@@ -1,5 +1,7 @@
 # three-steady
 
+[![CI](https://github.com/mrblackfree/three-steady/actions/workflows/ci.yml/badge.svg)](https://github.com/mrblackfree/three-steady/actions/workflows/ci.yml)
+
 **Keep three.js games steady on phones.** Fixes for iOS WebGL crashes, shader-compile hitches and GPU memory growth.
 
 All of it comes from [You and Me Level Up](https://nrnrlv.com) (너랑나랑 레벨업), a 3D MMORPG built on three.js that runs in the browser and ships as iOS, Android and desktop apps. Every module solved a problem we measured in that game. The numbers below come from there.

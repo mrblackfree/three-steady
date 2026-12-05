@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.1.0)
+## 0.1.0 (2026-12-05)
 
 First version, taken from the three.js code of You and Me Level Up:
 

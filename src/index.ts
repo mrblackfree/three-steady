@@ -1,0 +1,17 @@
+export { isAppleTouch } from './platform.js';
+export { guardContextLoss } from './context-guard.js';
+export type { ContextGuard, ContextGuardOptions } from './context-guard.js';
+export { keepPrograms, ProgramKeeper } from './program-keep.js';
+export type { ProgramKeepOptions, ProgramKeepStats } from './program-keep.js';
+export { singlePassGlows, isOrderIndependent } from './single-pass.js';
+export { fastBoneTransform, boneTransformAllocates } from './bone-transform.js';
+export { rollPointLights, unrollPointLights } from './point-lights.js';
+export { SpriteBatch, BatchSprite } from './sprite-batch.js';
+export type { SpriteBatchOptions, SpriteLike } from './sprite-batch.js';
+export { GpuSweeper } from './gpu-sweep.js';
+export type { GpuSweeperOptions, GpuSweeperStats } from './gpu-sweep.js';
+export { CompileBudget, warmScene } from './compile-budget.js';
+export type { CompileBudgetOptions, WarmSceneOptions } from './compile-budget.js';
+export { touchRecent } from './lru.js';
+export { preventPullToRefresh } from './pull-guard.js';
+export type { PullGuardOptions } from './pull-guard.js';

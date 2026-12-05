@@ -1,0 +1,191 @@
+# three-steady
+
+**Keep three.js games steady on phones.** Fixes for iOS WebGL crashes, shader-compile hitches and GPU memory growth.
+
+All of it comes from [You and Me Level Up](https://nrnrlv.com) (너랑나랑 레벨업), a 3D MMORPG built on three.js that runs in the browser and ships as iOS, Android and desktop apps. Every module solved a problem we measured in that game. The numbers below come from there.
+
+![The demo: 400 glows in one draw call, one-pass portal rings, eight point lights in a loop, effects that never link a shader twice](docs/demo.png)
+
+```sh
+npm install three-steady
+```
+
+`three` is a peer dependency (r160 or newer; tested with r186 and r187). Importing the package does nothing by itself: every fix is a function you call.
+
+## Quick start
+
+```js
+import * as THREE from 'three';
+import {
+  isAppleTouch, singlePassGlows, rollPointLights, fastBoneTransform,
+  guardContextLoss, keepPrograms, GpuSweeper, preventPullToRefresh,
+} from 'three-steady';
+
+// Global patches: once, before you create materials.
+singlePassGlows();
+rollPointLights();
+fastBoneTransform(); // does nothing on three r187+, which fixed it upstream
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+guardContextLoss(renderer, { onGone: () => { saveGame(); location.reload(); } });
+keepPrograms(renderer);
+const sweeper = new GpuSweeper({ images: isAppleTouch() }).watch(renderer);
+if (isAppleTouch()) preventPullToRefresh();
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  sweeper.update(scene, clock.getDelta());
+  renderer.render(scene, camera);
+});
+```
+
+## What is inside
+
+| Module | Problem it solves | Measured in the game |
+| --- | --- | --- |
+| [`guardContextLoss`](#guardcontextloss) | A lost WebGL context throws inside `render()` before three.js notices, and the game freezes for good | Frozen title screen on iPhones |
+| [`keepPrograms`](#keepprograms) | Disposing the last material of a shader deletes its program, so the next effect links it again mid-frame | A raid linked 186–249 programs every 40 s, 5–560 ms each |
+| [`CompileBudget`](#compilebudget--warmscene) | A frame that compiles a dozen shaders can take seconds; iOS kills the page | 14 programs in the first frame of a level; iPhones lost the page about every other try |
+| [`warmScene`](#compilebudget--warmscene) | A second renderer (portrait, minimap) compiles all its shaders in its first frame | 16 programs, 3.9 s in WebKit |
+| [`GpuSweeper`](#gpusweeper) | Geometries and textures taken out of the scene stay on the GPU until `dispose()`, which games rarely call | About 250 MB that nothing drew any more on an iPhone-sized page |
+| [`touchRecent`](#touchrecent) | Model caches that never forget anything | About 3 MB/s of growth in a busy town |
+| [`SpriteBatch`](#spritebatch) | Every `THREE.Sprite` is its own draw call | Sprites were 49 of 122 draw calls in town |
+| [`singlePassGlows`](#singlepassglows) | Transparent double-sided materials are drawn twice and look up their program twice | About 2,000 program look-ups a second, about 5 % of a phone frame |
+| [`rollPointLights`](#rollpointlights) | three.js writes out the point-light loop once per light, so shaders compile slowly (on Windows the most) | Compile time halved: 179 → 91 ms for MeshStandardMaterial |
+| [`fastBoneTransform`](#fastbonetransform) | `SkinnedMesh.applyBoneTransform` allocates on every call in r186 and earlier | WebKit page memory 572 MB → 1,180 MB while a town loaded |
+| [`preventPullToRefresh`](#preventpulltorefresh) | iOS reloads the page when a swipe pulls the page down, even through panels | One iPhone reloaded the game 4 times in 16 minutes |
+
+---
+
+### guardContextLoss
+
+```ts
+guardContextLoss(renderer, {
+  onGone?: () => boolean | void, // the context stayed lost: save and reload, say. Return false for "not now"
+  onRestored?: () => void,
+  waitMs = 4000,                 // how long it may stay lost while the page is visible
+  retryMs = 2000,                // how often onGone is asked again after "not now"
+}): { readonly lost: boolean; dispose(): void }
+```
+
+When the system takes the GPU away, `gl.isContextLost()` turns true at once, but three.js only learns about it from the `webglcontextlost` event a task later. A frame that needs a new shader program in between passes `null` to `gl.shaderSource`. Safari throws, the exception leaves your animation loop, and the game never draws again. The guard skips `render`, `compile` and `compileAsync` while the context is lost and swallows exceptions the loss caused. When the context comes back it redraws shadow maps. If the context does not come back while the page is visible, it calls `onGone`.
+
+### keepPrograms
+
+```ts
+const keeper = keepPrograms(renderer, { maxIdle = 96, idleMs = 600_000, sweepMs = 2000, keepShaderSources = true, maxShaderSources = 64 });
+keeper.stats();       // { on, held, idle, made, freed }
+keeper.releaseIdle(); // let unused programs go now, e.g. when leaving a level for good
+keeper.dispose();
+```
+
+Every program gets one extra holder: a bare material that three.js's own bookkeeping lists as using it. A program therefore outlives the materials that used it, and the next material with the same shader picks it up instead of linking it again. Idle programs are released through three.js's normal path: the oldest first past `maxIdle`, or after `idleMs`. For `ShaderMaterial`, the first drawn material of each shader text is kept alive when disposed, because three.js finds those programs by ids of the shader text.
+
+The keeper uses three.js internals (`renderer.info.programs`, `renderer.properties`). If they are missing it turns itself off (`stats().on === false`).
+
+### CompileBudget / warmScene
+
+```ts
+const budget = new CompileBudget({ perFrame = 2, slowFrameMs = 160 });
+budget.start();                       // a level starts loading
+// every frame:
+budget.before(renderer, scene, camera);
+renderer.render(scene, camera);
+budget.after();
+budget.stop();                        // ends once every waiting material has had its turn
+
+await warmScene(portraitRenderer, portraitScene, portraitCamera); // resolves with the programs compiled
+```
+
+While the budget runs, a frame may draw only `perFrame` materials that have no program yet. The others are hidden for that frame with `material.visible = false`, which changes no program, and get their turn in the next frames. Use it around moments that bring many new materials at once, typically behind a loading cover. `warmScene` compiles a scene one program per frame by drawing it into its renderer's canvas.
+
+### GpuSweeper
+
+```ts
+const sweeper = new GpuSweeper({ everySeconds = 6, idleSeconds = 75, images = false, sweepable? });
+sweeper.watch(renderer);                      // also catch what is uploaded and dropped between two looks
+sweeper.update(scene, deltaSeconds, extra?);  // every frame; extra = objects alive but out of the scene for now
+sweeper.stats();                              // { tracked, disposed }
+```
+
+Every few seconds the sweeper notes the geometries and textures the scene uses. One that has not been seen for `idleSeconds` is disposed. This is safe even if it comes back: three.js uploads it again on its next draw, so the worst case is one upload.
+
+It sweeps geometries, canvas textures and large data textures, plus image textures if `images: true` (a good choice on phones) and any texture marked `userData.sweep = true`. It never sweeps render targets or cube textures, nor anything marked `userData.keep = true`.
+
+### touchRecent
+
+```ts
+touchRecent(map, key, capacity, isDone?, onDrop?): number
+```
+
+Turns any `Map` into a most-recently-used cache without changing its type. Call it when you use an entry: the entry moves to the end, and the oldest entries past `capacity` are dropped. `isDone` can protect entries that are still loading.
+
+### SpriteBatch
+
+```ts
+const batch = new SpriteBatch(texture0, texture1?, { capacity = 64, blending = AdditiveBlending, renderOrder = 0 });
+scene.add(batch);
+const s = batch.addSprite(color, opacity, textureIndex /* 0 | 1 */);
+s.position.set(x, y, z); s.scale.set(w, h, 1); s.center.set(0.5, 0); s.material.opacity = 0.5; s.visible = false;
+s.removeFromParent();
+```
+
+All of a batch's sprites are drawn as one instanced quad, so the whole batch is one draw call. They look the way three.js draws a `Sprite`: the same billboarding, size, centre, colour, opacity, blending and fog. `BatchSprite` can stand in for `Sprite` in code that only moves and fades it. It does not support rotation, raycasting or parenting, and each batch can use at most two textures.
+
+### singlePassGlows
+
+```ts
+singlePassGlows(): boolean        // once, before creating materials
+isOrderIndependent(material): boolean
+```
+
+three.js draws a transparent `DoubleSide` material twice: back faces, then front faces. When the material is additive and writes no depth, the two passes give exactly the pixels of one, because addition does not depend on order. With this patch, `forceSinglePass` defaults to true for exactly those materials. Every other material keeps three's two passes, and setting `forceSinglePass = true` yourself still works.
+
+### rollPointLights
+
+```ts
+rollPointLights(): boolean   // once, before the first shader compiles
+unrollPointLights(): void    // for A/B comparisons
+```
+
+This rewrites three's `lights_fragment_begin` shader chunk so point lights are lit in a real loop instead of one written-out copy per light. The image is identical (the self-test compares pixels) and compiles in about half the time. Measured with 11 lights in headless Edge on Direct3D 11 with no shader cache: MeshStandardMaterial 179 → 91 ms, skinned 164 → 78 ms, MeshLambertMaterial 55 → 37 ms, with the same GPU time per frame. If any point light casts a shadow, the program keeps three's own code. If the chunk is not one it recognises, the function returns `false` and changes nothing.
+
+### fastBoneTransform
+
+```ts
+fastBoneTransform(): boolean     // true when patched, false when three.js does not need it
+boneTransformAllocates(): boolean
+```
+
+In r186 and earlier, `applyBoneTransform` spreads a `Vector3` (`_baseVector.set( ...target, 1 )`), which allocates an iterator on every call. Measuring or baking skinned meshes calls it once per vertex. three.js r187 fixed this upstream. The patch applies the same arithmetic without the spread, and only on versions that still have it.
+
+### preventPullToRefresh
+
+```ts
+const remove = preventPullToRefresh({ onHold?, decidePx = 3 });
+```
+
+The guard holds back (`preventDefault`) any drag that nothing under the finger can scroll in that direction, so the page itself never moves. Panels and lists that can scroll still scroll. Taps, joysticks, text fields and pointer handlers are not affected. Use it as `if (isAppleTouch()) preventPullToRefresh()`.
+
+## Things to know
+
+- Some functions patch three.js prototypes (`singlePassGlows`, `fastBoneTransform`, `keepPrograms` with `keepShaderSources`) or wrap renderer methods (`guardContextLoss`, `keepPrograms`, `GpuSweeper.watch`). Each checks what it patches and does nothing if three.js differs from what it expects. Each can be undone, except the global patches, which are meant to be installed once at start-up.
+- `keepPrograms`, `CompileBudget` and `GpuSweeper` read three.js internals that have been stable for many releases. Run the self-tests (below) after a three.js upgrade.
+- WebGPU (`WebGPURenderer`) is not covered. Everything here targets `WebGLRenderer`.
+
+## Development
+
+```sh
+npm install
+npm test                                  # unit tests (Vitest)
+THREE_PACKAGE=three186 npm test           # the same tests against three r186
+npm run check:browser                     # WebGL self-tests in a headless Chrome or Edge installed on this machine
+npm run demo                              # the visual demo; /selftest.html runs the self-tests in your browser
+npm run build
+```
+
+The browser self-tests check each claim against a control. Without the keeper both programs are linked again; with it both are reused. Without the guard the loss gap throws a `TypeError`; with it nothing throws. Point lights in a loop give the same pixels as three's code. A batch of 100 sprites is 1 draw call while 100 `Sprite`s are 100. A double-sided glow is 1 draw while glass is 2. The budget compiles at most 2 programs a frame. A mesh drawn and dropped between two looks is still freed when the sweeper watches the renderer.
+
+## License
+
+MIT

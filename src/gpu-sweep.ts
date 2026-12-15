@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { ownListeners, TEXTURE_SLOTS as SLOTS } from './internal.js';
 
 /**
  * Why this exists
@@ -24,8 +25,10 @@ import * as THREE from 'three';
  * Meshes three draws that are in no scene graph (the background's plane or box) are never swept: three uploads their
  * geometry only once.
  *
- * Something that comes back while it waits for its turn may still be disposed and is then uploaded once more, as if
- * it had come back right after the look.
+ * While a batch is being disposed, the sweeper checks again before each part: with `watch()`, whatever the renderer draws
+ * (its geometry, its material's textures, the textures on the object) counts as in use at once; without it, the scene
+ * is looked through again every quarter second, so something back for less than that may still go (and is uploaded
+ * again when drawn, as before).
  *
  * Which textures are swept: canvas textures, data textures (except small ones such as bone textures) and textures
  * you mark with `texture.userData.sweep = true`; with `images: true` also image textures (`HTMLImageElement`,
@@ -88,10 +91,6 @@ type Holder = THREE.Object3D & {
   customDistanceMaterial?: THREE.Material;
 };
 
-/** Texture slots that materials keep textures in. */
-const SLOTS = ['map', 'normalMap', 'emissiveMap', 'alphaMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'bumpMap', 'specularMap', 'gradientMap', 'lightMap', 'displacementMap', 'envMap', 'matcap',
-  'clearcoatMap', 'clearcoatNormalMap', 'clearcoatRoughnessMap', 'sheenColorMap', 'sheenRoughnessMap', 'transmissionMap', 'thicknessMap', 'specularIntensityMap', 'specularColorMap', 'iridescenceMap', 'iridescenceThicknessMap', 'anisotropyMap'] as const;
-
 /* ---- upload tracking: one hook on EventDispatcher, shared by every watching sweeper ---- */
 
 /** The sweeper whose renderer is drawing right now (null outside a watched render). */
@@ -151,6 +150,8 @@ export class GpuSweeper {
   private readonly forget: (this: Resource) => void;
   /** Materials already looked through during the current look (a material shared by many meshes is read once). */
   private readonly mats = new Set<THREE.Material>();
+  /** Clock of the last look through the scene. */
+  private noted = 0;
   private readonly see = (o: THREE.Object3D) => this.seeObject(o as Holder);
 
   constructor(options: GpuSweeperOptions = {}) {
@@ -167,6 +168,7 @@ export class GpuSweeper {
       this.removeEventListener('dispose', forget as never);
     };
     this.forget = forget;
+    ownListeners.add(forget);
   }
 
   /**
@@ -209,6 +211,8 @@ export class GpuSweeper {
           if (object.parent === null && scene !== null && object !== scene) self.pin(geometry);
           else if (at !== self.clock) self.seen.set(geometry, self.clock);
         }
+        // while a batch waits to be disposed: what is drawn now is in use, textures included
+        if (self.head < self.queue.length) self.seeDrawn(object as Holder, material);
       }
       return draw.call(this, camera, scene, geometry, material, object, group);
     } as Draw;
@@ -294,6 +298,25 @@ export class GpuSweeper {
   private seeMaterial(m: THREE.Material) {
     if (this.mats.has(m)) return;
     this.mats.add(m);
+    this.scanMaterial(m);
+  }
+
+  /**
+   * A draw while a batch waits: its material's textures and the textures on the object are in use. Read at every draw,
+   * since a material's textures can change between two draws of it (a uniform set in onBeforeRender).
+   */
+  private seeDrawn(o: Holder, m: THREE.Material) {
+    this.scanMaterial(m);
+    if (o.skeleton) this.seeTexture(o.skeleton.boneTexture);
+    if (o.isInstancedMesh) this.seeTexture(o.morphTexture);
+    if (o.isBatchedMesh) {
+      this.seeTexture(o._matricesTexture);
+      this.seeTexture(o._indirectTexture);
+      this.seeTexture(o._colorsTexture);
+    }
+  }
+
+  private scanMaterial(m: THREE.Material) {
     const slots = m as unknown as Record<string, unknown>;
     for (const k of SLOTS) this.seeTexture(slots[k]);
     // a shader material's own textures are in use too
@@ -327,6 +350,7 @@ export class GpuSweeper {
     this.clock += deltaSeconds;
     if (this.clock >= this.next) {
       this.next = this.clock + this.every;
+      this.noted = this.clock;
       this.note(scene, typeof extra === 'function' ? extra() : extra);
       for (const [r, at] of this.seen) {
         if (this.clock - at >= this.idle && !this.queued.has(r)) {
@@ -334,6 +358,10 @@ export class GpuSweeper {
           this.queue.push(r);
         }
       }
+    } else if (this.head < this.queue.length && this.clock - this.noted >= 0.25) {
+      // a batch waits: something may have come back since the look
+      this.noted = this.clock;
+      this.note(scene, typeof extra === 'function' ? extra() : extra);
     }
     if (this.head < this.queue.length) this.drain();
   }

@@ -74,6 +74,29 @@ describe('SpriteBatch', () => {
     expect(versions()).toEqual([v1[0], v1[1], v1[2], v1[3] + 1]);
   });
 
+  it('removes a sprite without searching, and keeps the order of the others', () => {
+    const batch = new SpriteBatch(tex(), null, { capacity: 4 });
+    const sprites = [0, 1, 2, 3].map((i) => {
+      const s = batch.addSprite();
+      s.position.x = i;
+      return s;
+    });
+    sprites[1].removeFromParent();
+    sprites[1].removeFromParent();
+    batch.removeSprite(sprites[3]);
+    expect(batch.size).toBe(2);
+    // room again for two
+    const a = batch.addSprite(), b = batch.addSprite();
+    a.position.x = 4;
+    b.position.x = 5;
+    expect(batch.size).toBe(4);
+    expect(batch.addSprite() && batch.size).toBe(4);
+    sync(batch);
+    expect(batch.geometry.instanceCount).toBe(4);
+    const xs = Array.from(batch.geometry.getAttribute('iPos').array).filter((_, i) => i % 3 === 0).slice(0, 4);
+    expect(xs).toEqual([0, 2, 4, 5]);
+  });
+
   it('reads one texture per pixel when it has one texture', () => {
     const one = new SpriteBatch(tex());
     const t = tex();

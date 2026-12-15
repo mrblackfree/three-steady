@@ -7,6 +7,7 @@ import {
   SpriteBatch,
   guardContextLoss,
   keepPrograms,
+  preventPullToRefresh,
   rollPointLights,
   singlePassGlows,
   unrollPointLights,
@@ -208,6 +209,66 @@ await test('ProgramKeeper: kept ShaderMaterial sources make room for new ones an
   assert(again.every(Boolean), `the two kept texts were linked again (${again})`);
   assert(afterIdle.join() === '1,1,1', `after idleMs, freed ${afterIdle} (expected 1,1,1)`);
   return 'oldest kept text made room for the newest; both kept texts reused; all let go after idleMs';
+});
+
+await test('ProgramKeeper: links no program of its own, and still keeps', () => {
+  const r = makeRenderer();
+  const gl = r.getContext();
+  let links = 0;
+  const link = gl.linkProgram;
+  gl.linkProgram = function (this: WebGL2RenderingContext, program: WebGLProgram) {
+    links++;
+    return link.call(this, program);
+  };
+  const keeper = keepPrograms(r);
+  const atStart = links;
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const mesh = new THREE.Mesh<THREE.BufferGeometry, THREE.Material>(new THREE.PlaneGeometry(), new THREE.MeshLambertMaterial());
+  scene.add(mesh);
+  r.render(scene, cam);
+  const first = programOf(r, mesh.material);
+  mesh.material.dispose();
+  mesh.material = new THREE.MeshLambertMaterial();
+  r.render(scene, cam);
+  const same = programOf(r, mesh.material) === first;
+  gl.linkProgram = link;
+  keeper.dispose();
+  r.forceContextLoss();
+  assert(atStart === 0, `keepPrograms linked ${atStart} program(s) of its own when it started`);
+  assert(first && same, 'the disposed material’s program was linked again');
+  return 'no link when the keeper starts; the first real material taught it the handler and its program was kept';
+});
+
+await test('ProgramKeeper: learns the renderer’s handler, not the shadow map’s (alpha-tested caster)', () => {
+  const r = makeRenderer();
+  r.shadowMap.enabled = true;
+  const keeper = keepPrograms(r);
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const light = new THREE.DirectionalLight(0xffffff, 1);
+  light.castShadow = true;
+  light.position.set(0, 0, 5);
+  scene.add(light);
+  const map = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+  map.needsUpdate = true;
+  // three's shadow map puts its own dispose listener on this material before the renderer compiles it
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(), new THREE.MeshStandardMaterial({ map, alphaTest: 0.5 }));
+  mesh.castShadow = true;
+  scene.add(mesh);
+  r.render(scene, cam);
+  const linked = programCount(r);
+  mesh.material.dispose();
+  scene.remove(mesh);
+  r.render(scene, cam);
+  const held = programCount(r);
+  keeper.releaseIdle();
+  const after = programCount(r);
+  keeper.dispose();
+  r.forceContextLoss();
+  assert(held === linked, `the keeper did not hold the programs (${linked} → ${held})`);
+  assert(after < held, `releaseIdle let no program go (${held} → ${after}): the keeper took another listener for the renderer’s`);
+  return `programs ${linked}, held after dispose ${held}, after releaseIdle ${after}`;
 });
 
 await test('ProgramKeeper: each renderer keeps its own shader texts', () => {
@@ -485,6 +546,450 @@ await test('CompileBudget: a material its mesh never draws does not hold the oth
   return `drawn material compiled in frame ${frames}; stop() finished`;
 });
 
+await test('CompileBudget: new geometries go to the GPU a few megabytes a frame', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 8, uploadBytesPerFrame: 2 * 1024 * 1024 });
+  const scene = new THREE.Scene();
+  const mat = new THREE.MeshBasicMaterial();
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  // a first small geometry while the budget is idle (it learns how the renderer marks uploaded geometries)
+  scene.add(new THREE.Mesh(new THREE.PlaneGeometry(0.1, 0.1), mat));
+  draw();
+  // six geometries of 1 MiB each (all at the origin, in view)
+  const big = () => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(87381 * 3), 3));
+    return g;
+  };
+  for (let i = 0; i < 6; i++) scene.add(new THREE.Mesh(big(), mat));
+  budget.start();
+  const perFrame: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = r.info.memory.geometries;
+    draw();
+    perFrame.push(r.info.memory.geometries - before);
+  }
+  budget.stop();
+  draw();
+  const total = perFrame.reduce((a, b) => a + b, 0);
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 2, `a frame uploaded ${Math.max(...perFrame)} geometries of 1 MiB (budget 2 MiB): ${perFrame.join(', ')}`);
+  assert(total === 6, `only ${total} of 6 geometries were uploaded: ${perFrame.join(', ')}`);
+  return `geometries uploaded per frame: ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: new textures go to the GPU a few megabytes a frame', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 8, uploadBytesPerFrame: 2 * 1024 * 1024 });
+  const scene = new THREE.Scene();
+  // 1 MiB textures; their programs are made first, before the pictures arrive
+  const textures = Array.from({ length: 6 }, () => new THREE.DataTexture(new Uint8Array(512 * 512 * 4), 512, 512));
+  for (const t of textures) scene.add(new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), new THREE.MeshBasicMaterial({ map: t })));
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  draw();
+  const before0 = r.info.memory.textures;
+  for (const t of textures) t.needsUpdate = true;
+  budget.start();
+  const perFrame: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = r.info.memory.textures;
+    draw();
+    perFrame.push(r.info.memory.textures - before);
+  }
+  budget.stop();
+  draw();
+  const total = r.info.memory.textures - before0;
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 2, `a frame uploaded ${Math.max(...perFrame)} textures of 1 MiB (budget 2 MiB): ${perFrame.join(', ')}`);
+  assert(total === 6, `only ${total} of 6 textures were uploaded`);
+  return `textures uploaded per frame: ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: a material on an instanced mesh for the first time waits for its turn', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 1 });
+  const scene = new THREE.Scene();
+  const mats = Array.from({ length: 4 }, (_, i) => {
+    const m = new THREE.MeshBasicMaterial();
+    m.defines = { STEADY_VARIANT: i };
+    scene.add(new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m));
+    return m;
+  });
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  draw();
+  const plain = programCount(r);
+  // the same materials on instanced meshes: four new programs
+  for (const m of mats) scene.add(new THREE.InstancedMesh(new THREE.PlaneGeometry(0.2, 0.2), m, 2));
+  budget.start();
+  const perFrame: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = programCount(r);
+    draw();
+    perFrame.push(programCount(r) - before);
+  }
+  budget.stop();
+  draw();
+  const made = programCount(r) - plain;
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 1, `a frame compiled ${Math.max(...perFrame)} instancing programs (perFrame 1): ${perFrame.join(', ')}`);
+  assert(made === 4, `${made} instancing programs instead of 4`);
+  return `instancing programs per frame: ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: a new light makes lit materials compile again a few per frame', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 2 });
+  const scene = new THREE.Scene();
+  const light = new THREE.PointLight(0xffffff, 5);
+  light.position.set(0, 0, 2);
+  scene.add(light);
+  for (let i = 0; i < 6; i++) {
+    const m = new THREE.MeshLambertMaterial();
+    m.defines = { STEADY_LIT: i };
+    scene.add(new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m));
+  }
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  draw();
+  budget.start();
+  draw();
+  const lit = programCount(r);
+  // one more light: every lit material needs a new program
+  const second = new THREE.PointLight(0xff0000, 5);
+  second.position.set(1, 0, 2);
+  scene.add(second);
+  const perFrame: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = programCount(r);
+    draw();
+    perFrame.push(programCount(r) - before);
+  }
+  budget.stop();
+  draw();
+  const made = programCount(r) - lit;
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 2, `a frame compiled ${Math.max(...perFrame)} programs after the light came (perFrame 2): ${perFrame.join(', ')}`);
+  assert(made === 6, `${made} programs for two lights instead of 6`);
+  return `programs per frame after a second light: ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: started before the renderer’s first draw, new geometries still wait', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 8, uploadBytesPerFrame: 2 * 1024 * 1024 });
+  const scene = new THREE.Scene();
+  const mat = new THREE.MeshBasicMaterial();
+  for (let i = 0; i < 6; i++) {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(87381 * 3), 3));
+    scene.add(new THREE.Mesh(g, mat));
+  }
+  budget.start();
+  const perFrame: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = r.info.memory.geometries;
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+    perFrame.push(r.info.memory.geometries - before);
+  }
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 2, `a frame uploaded ${Math.max(...perFrame)} geometries of 1 MiB (budget 2 MiB): ${perFrame.join(', ')}`);
+  assert(perFrame.reduce((a, b) => a + b, 0) === 6, `not all 6 geometries were uploaded: ${perFrame.join(', ')}`);
+  return `geometries uploaded per frame from the very first: ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: a texture the program does not sample does not hold the others up', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 8, uploadBytesPerFrame: 2 * 1024 * 1024 });
+  const scene = new THREE.Scene();
+  // clearcoat 0: three never samples (or uploads) its 4 MiB clearcoat map
+  const unused = new THREE.DataTexture(new Uint8Array(1024 * 1024 * 4), 1024, 1024);
+  unused.needsUpdate = true;
+  scene.add(new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), new THREE.MeshPhysicalMaterial({ clearcoat: 0, clearcoatMap: unused })));
+  const textures = Array.from({ length: 3 }, () => new THREE.DataTexture(new Uint8Array(512 * 512 * 4), 512, 512));
+  for (const t of textures) scene.add(new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), new THREE.MeshBasicMaterial({ map: t })));
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  draw();
+  for (const t of textures) t.needsUpdate = true;
+  const before = r.info.memory.textures;
+  budget.start();
+  budget.stop();
+  let frames = 0;
+  while (budget.active && frames < 12) {
+    draw();
+    frames++;
+  }
+  const uploaded = r.info.memory.textures - before;
+  r.forceContextLoss();
+  assert(!budget.active, `the budget never finished: ${uploaded} of 3 textures uploaded after ${frames} frames`);
+  assert(uploaded === 3, `${uploaded} of 3 textures uploaded`);
+  return `all 3 textures uploaded and the budget finished after ${frames} frames`;
+});
+
+await test('CompileBudget: a material’s turn brings its textures within the upload limit', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 4, uploadBytesPerFrame: 2 * 1024 * 1024 });
+  const scene = new THREE.Scene();
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  draw();
+  for (let i = 0; i < 4; i++) {
+    const t = new THREE.DataTexture(new Uint8Array(512 * 512 * 4), 512, 512);
+    t.needsUpdate = true;
+    const m = new THREE.MeshBasicMaterial({ map: t });
+    m.defines = { STEADY_JOINT: i };
+    scene.add(new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m));
+  }
+  budget.start();
+  const perFrame: number[] = [];
+  for (let f = 0; f < 5; f++) {
+    const before = r.info.memory.textures;
+    draw();
+    perFrame.push(r.info.memory.textures - before);
+  }
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 2, `a frame uploaded ${Math.max(...perFrame)} textures of 1 MiB with new programs (budget 2 MiB): ${perFrame.join(', ')}`);
+  assert(perFrame.reduce((a, b) => a + b, 0) === 4, `not all 4 textures were uploaded: ${perFrame.join(', ')}`);
+  return `textures per frame with their programs: ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: a new material on a plain and an instanced mesh counts two programs', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 1 });
+  const scene = new THREE.Scene();
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  draw();
+  const start = programCount(r);
+  for (let i = 0; i < 3; i++) {
+    const m = new THREE.MeshBasicMaterial();
+    m.defines = { STEADY_KINDS: i };
+    scene.add(new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m), new THREE.InstancedMesh(new THREE.PlaneGeometry(0.2, 0.2), m, 2));
+  }
+  budget.start();
+  const perFrame: number[] = [];
+  for (let f = 0; f < 8; f++) {
+    const before = programCount(r);
+    draw();
+    perFrame.push(programCount(r) - before);
+  }
+  const made = programCount(r) - start;
+  // every program made: the next frames draw all 6 meshes (no kind taken for new again)
+  draw();
+  const calls = r.info.render.calls;
+  const waiting = budget.waiting;
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 1, `a frame compiled ${Math.max(...perFrame)} programs (perFrame 1): ${perFrame.join(', ')}`);
+  assert(made === 6, `${made} programs instead of 6`);
+  assert(calls === 6 && waiting === 0, `after all programs were made: ${calls} of 6 meshes drawn, ${waiting} waiting`);
+  return `programs per frame: ${perFrame.join(', ')}; then all 6 meshes drawn, none waiting`;
+});
+
+await test('CompileBudget: two scenes with different lights drawn in turn hide nothing', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 1 });
+  const scenes = [1, 2].map((lights, s) => {
+    const scene = new THREE.Scene();
+    for (let i = 0; i < lights; i++) scene.add(new THREE.PointLight(0xffffff, 1));
+    for (let i = 0; i < 4; i++) {
+      const m = new THREE.MeshLambertMaterial();
+      m.defines = { STEADY_SCENE: s * 10 + i };
+      scene.add(new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m));
+    }
+    return scene;
+  });
+  const draw = (scene: THREE.Scene) => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+    return r.info.render.calls;
+  };
+  for (let f = 0; f < 2; f++) for (const s of scenes) draw(s);
+  const programs = programCount(r);
+  budget.start();
+  const calls: number[] = [];
+  for (let f = 0; f < 4; f++) for (const s of scenes) calls.push(draw(s));
+  r.forceContextLoss();
+  assert(calls.every((c) => c === 4), `draw calls per scene render: ${calls.join(', ')} (4 expected: lit materials were held back as if the lights had changed)`);
+  assert(programCount(r) === programs, 'new programs were compiled');
+  return `every render drew all 4 meshes: ${calls.join(', ')}`;
+});
+
+await test('CompileBudget: a budgeted render inside the render keeps the outer frame’s limits', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 1 });
+  const scene = new THREE.Scene();
+  const inner = new THREE.Scene();
+  const target = new THREE.WebGLRenderTarget(8, 8);
+  scene.onBeforeRender = () => {
+    budget.before(r, inner, cam);
+    const was = r.getRenderTarget();
+    r.setRenderTarget(target);
+    r.render(inner, cam);
+    r.setRenderTarget(was);
+    budget.after();
+  };
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  draw();
+  const start = programCount(r);
+  for (let i = 0; i < 4; i++) {
+    const m = new THREE.MeshBasicMaterial();
+    m.defines = { STEADY_NESTED: i };
+    scene.add(new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m));
+  }
+  budget.start();
+  const perFrame: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = programCount(r);
+    draw();
+    perFrame.push(programCount(r) - before);
+  }
+  const made = programCount(r) - start;
+  target.dispose();
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 1, `a frame compiled ${Math.max(...perFrame)} programs (perFrame 1): ${perFrame.join(', ')}`);
+  assert(made === 4, `${made} programs instead of 4`);
+  return `programs per frame with a render inside: ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: materials shared by a fogged and a clear scene drawn in turn are not held back', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 1 });
+  const mats = [0, 1].map((i) => {
+    const m = new THREE.MeshBasicMaterial();
+    m.defines = { STEADY_FOG: i };
+    return m;
+  });
+  const scenes = [true, false].map((fogged) => {
+    const scene = new THREE.Scene();
+    if (fogged) scene.fog = new THREE.Fog(0x000000, 1, 50);
+    for (const m of mats) scene.add(new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m));
+    return scene;
+  });
+  const draw = (scene: THREE.Scene) => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+    return r.info.render.calls;
+  };
+  for (let f = 0; f < 2; f++) for (const sc of scenes) draw(sc);
+  budget.start();
+  const calls: number[] = [];
+  for (let f = 0; f < 4; f++) for (const sc of scenes) calls.push(draw(sc));
+  r.forceContextLoss();
+  // the budget learns what three has only from what it sees while running: the first round may give a turn
+  assert(calls.slice(2).every((c) => c === 2), `draw calls per render: ${calls.join(', ')} (2 expected after the first round)`);
+  return `draw calls per render: ${calls.join(', ')} (after the first round nothing is held back)`;
+});
+
+await test('CompileBudget: a transparent double-sided material counts two programs', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 2 });
+  const scene = new THREE.Scene();
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  draw();
+  const start = programCount(r);
+  for (let i = 0; i < 3; i++) {
+    const m = new THREE.MeshBasicMaterial({ transparent: true, side: THREE.DoubleSide });
+    m.defines = { STEADY_TWO_PASS: i };
+    scene.add(new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m));
+  }
+  budget.start();
+  const perFrame: number[] = [];
+  for (let f = 0; f < 5; f++) {
+    const before = programCount(r);
+    draw();
+    perFrame.push(programCount(r) - before);
+  }
+  const made = programCount(r) - start;
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 2, `a frame compiled ${Math.max(...perFrame)} programs (perFrame 2): ${perFrame.join(', ')}`);
+  assert(made === 6, `${made} programs instead of 6`);
+  return `programs per frame: ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: lit meshes shown after a light change still wait for their turn', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 1 });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.PointLight(0xffffff, 1));
+  const meshes = Array.from({ length: 4 }, (_, i) => {
+    const m = new THREE.MeshLambertMaterial();
+    m.defines = { STEADY_LATE: i };
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+    scene.add(mesh);
+    return mesh;
+  });
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  draw();
+  for (const m of meshes) m.visible = false;
+  budget.start();
+  draw();
+  scene.add(new THREE.PointLight(0xff0000, 1));
+  draw();
+  for (const m of meshes) m.visible = true;
+  const perFrame: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = programCount(r);
+    draw();
+    perFrame.push(programCount(r) - before);
+  }
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 1, `a frame compiled ${Math.max(...perFrame)} programs (perFrame 1): ${perFrame.join(', ')}`);
+  assert(perFrame.reduce((a, b) => a + b, 0) === 4, `not all 4 programs for two lights were made: ${perFrame.join(', ')}`);
+  return `programs per frame once shown: ${perFrame.join(', ')}`;
+});
+
 await test('warmScene: compiles one program per frame, then the real draw compiles none', async () => {
   const r = makeRenderer();
   const cam = camera();
@@ -664,6 +1169,116 @@ await test('GpuSweeper.watch: three’s own background mesh keeps its geometry',
   assert(after > 200, `after 6 s the background is gone (red ${before} → ${after})`);
   assert(back > 200, `after 4 s of a plain colour the texture background is gone for good (red ${back})`);
   return `background drawn before and after 6 s with idleSeconds 2, and again after 4 s of a plain colour (red ${before} → ${after} → ${back})`;
+});
+
+await test('GpuSweeper: something that comes back while its batch is disposed is kept', () => {
+  const run = (watch: boolean, dt: number) => {
+    const r = makeRenderer();
+    const cam = camera();
+    const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 2, disposePerUpdate: 2 });
+    if (watch) sweeper.watch(r);
+    const scene = new THREE.Scene();
+    const textures: THREE.DataTexture[] = [];
+    const meshes = Array.from({ length: 10 }, () => {
+      const t = new THREE.DataTexture(new Uint8Array(128 * 128 * 4), 128, 128);
+      t.needsUpdate = true;
+      textures.push(t);
+      return new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), new THREE.MeshBasicMaterial({ map: t }));
+    });
+    scene.add(...meshes);
+    let freed = 0;
+    const last = meshes[9];
+    textures[9].addEventListener('dispose', () => freed++);
+    last.geometry.addEventListener('dispose', () => freed++);
+    const step = (s: number) => {
+      sweeper.update(scene, s);
+      r.render(scene, cam);
+    };
+    step(1);
+    scene.remove(...meshes);
+    // until the batch starts going
+    for (let i = 0; i < 6 && sweeper.stats().pending === 0; i++) step(1);
+    const pending = sweeper.stats().pending;
+    // the last one comes back before its turn
+    scene.add(last);
+    for (let i = 0; i < 20 && sweeper.stats().pending > 0; i++) step(dt);
+    sweeper.dispose();
+    r.forceContextLoss();
+    return { pending, freed };
+  };
+  const watched = run(true, 0.016), looked = run(false, 0.3);
+  assert(watched.pending > 4, `the batch was too small to test (${watched.pending})`);
+  assert(watched.freed === 0, `with watch(): disposed ${watched.freed} resource(s) of a mesh drawn again while it waited`);
+  assert(looked.freed === 0, `without watch(): disposed ${looked.freed} resource(s) of a mesh back in the scene while it waited`);
+  return `batch of ${watched.pending}: the returning mesh kept its texture and geometry (with watch and without)`;
+});
+
+await test('guardContextLoss: a compileAsync still compiling when the context is lost resolves', async () => {
+  const run = async (guarded: boolean) => {
+    const r = makeRenderer();
+    const gl = r.getContext();
+    // a phone still compiling when the context goes: the driver says "not yet" until then
+    const ask = gl.getProgramParameter;
+    gl.getProgramParameter = function (this: WebGL2RenderingContext, program: WebGLProgram, name: number) {
+      if (name === 0x91b1 && !this.isContextLost()) return false;
+      return ask.call(this, program, name);
+    };
+    const guard = guarded ? guardContextLoss(r) : null;
+    const scene = new THREE.Scene();
+    scene.add(new THREE.Mesh(new THREE.SphereGeometry(), new THREE.MeshStandardMaterial()));
+    const done = r.compileAsync(scene, camera());
+    await sleep(30);
+    r.getContext().getExtension('WEBGL_lose_context')?.loseContext();
+    const how = await Promise.race([done.then(() => 'resolved'), sleep(1500).then(() => 'stuck')]);
+    gl.getProgramParameter = ask;
+    guard?.dispose();
+    return how;
+  };
+  const parallel = makeRenderer();
+  const has = parallel.extensions.has('KHR_parallel_shader_compile');
+  parallel.forceContextLoss();
+  if (!has) return 'skipped: this browser has no KHR_parallel_shader_compile (three does not poll without it)';
+  // a lost context answers "ready" to the completion query (KHR_parallel_shader_compile), so three's polling ends
+  const without = await run(false), withGuard = await run(true);
+  assert(without === 'resolved', 'without the guard compileAsync never settled after the context was lost');
+  assert(withGuard === 'resolved', 'with the guard compileAsync never settled after the context was lost');
+  return 'the browser reports a lost context’s programs as ready: compileAsync resolved, with the guard and without';
+});
+
+await test('preventPullToRefresh: a tap reads no layout, a drag over boxes that do not scroll reads no sizes', () => {
+  const outer = document.createElement('div'), inner = document.createElement('div');
+  outer.append(inner);
+  document.body.append(outer);
+  const remove = preventPullToRefresh();
+  let reads = 0;
+  const keys = ['scrollHeight', 'scrollWidth', 'clientHeight', 'clientWidth'] as const;
+  const saved = keys.map((k) => [k, Object.getOwnPropertyDescriptor(Element.prototype, k)!] as const);
+  for (const [k, d] of saved) {
+    Object.defineProperty(Element.prototype, k, {
+      configurable: true,
+      get(this: Element) {
+        reads++;
+        return d.get!.call(this);
+      },
+    });
+  }
+  const touch = (type: string, x: number, y: number) => {
+    const e = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(e, 'touches', { value: [{ clientX: x, clientY: y }] });
+    inner.dispatchEvent(e);
+    return e;
+  };
+  touch('touchstart', 10, 10);
+  const atStart = reads;
+  const held = touch('touchmove', 10, 40).defaultPrevented;
+  const atMove = reads;
+  for (const [k, d] of saved) Object.defineProperty(Element.prototype, k, d);
+  remove();
+  outer.remove();
+  assert(atStart === 0, `a touch start read element sizes ${atStart} times`);
+  assert(atMove === 0, `a drag over boxes that do not scroll read element sizes ${atMove} times`);
+  assert(held, 'the downward drag was not held back');
+  return 'no size read on touch start or on a drag over boxes that do not scroll; the pull was held back';
 });
 
 const done = { done: true, passed: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, results, three: THREE.REVISION, userAgent: navigator.userAgent };

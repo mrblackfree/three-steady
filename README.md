@@ -83,14 +83,14 @@ keeper.dispose();
 
 Every program gets one extra holder: a bare material that three.js's own bookkeeping lists as using it. A program therefore outlives the materials that used it, and the next material with the same shader picks it up instead of linking it again. Idle programs are released through three.js's normal path: the oldest first past `maxIdle`, or after `idleMs`. A program is idle from the moment its last material lets go of it, even between two sweeps. Deleting a program makes three.js walk its whole vertex-array table, so a sweep lets go of `releasePerSweep` programs at most; the rest wait for the next sweeps. For `ShaderMaterial`, one drawn material of each shader text is kept alive when disposed, per renderer, because three.js finds those programs by ids of the shader text. At most `maxShaderSources` texts are kept: a new one makes room by letting go of the text disposed longest ago. A text no material has been disposed with for `idleMs` is let go too, since a kept material still holds its uniforms, textures included. `releaseIdle()` lets all of them go.
 
-The keeper uses three.js internals (`renderer.info.programs`, `renderer.properties`). If they are missing it turns itself off (`stats().on === false`).
+The keeper links no program of its own: it learns three.js's material dispose handler from the first material three.js compiles after the keeper starts, and holds programs from then on (those linked before are held as well). It uses three.js internals (`renderer.info.programs`, `renderer.properties`). If they are missing it turns itself off (`stats().on === false`).
 
 ### CompileBudget / warmScene
 
 ```ts
-const budget = new CompileBudget({ perFrame = 2, slowFrameMs = 160 });
+const budget = new CompileBudget({ perFrame = 2, slowFrameMs = 160, uploadBytesPerFrame = 4 MiB });
 budget.start();                       // a level starts loading
-// every frame:
+// every frame, also while the budget is not running (it learns how the renderer marks uploaded geometries):
 budget.before(renderer, scene, camera);
 renderer.render(scene, camera);
 budget.after();
@@ -99,7 +99,7 @@ budget.stop();                        // ends once every waiting material in vie
 await warmScene(portraitRenderer, portraitScene, portraitCamera); // resolves with the programs compiled
 ```
 
-While the budget runs, a frame may draw only `perFrame` materials that have no program yet, chosen among those on objects in the camera's view. The others are hidden for that frame with `material.visible = false`, which changes no program, and get their turn in the next frames, including those out of view: when the camera turns to them, they still come in `perFrame` at a time (until then such an object casts no shadow either). Use it around moments that bring many new materials at once, typically behind a loading cover. It looks at objects as three.js is about to draw them (world matrices of this frame, LOD levels, array materials through their groups); a material that had its turn but was not drawn waits behind the others. With an `ArrayCamera` or in WebXR every material counts as in view. It does not spread the scene's `overrideMaterial`, a new program for a material that already has one (the same material on a skinned or instanced mesh for the first time, or every lit material when the number of lights changes), nor geometry uploads. `warmScene` compiles a scene one program per frame by drawing it into its renderer's canvas, with only the material being compiled shown.
+While the budget runs, a frame may draw only `perFrame` materials that need a new program, chosen among those on objects in the camera's view. That is a material with no program yet, and also one whose program three.js has to make again: after `needsUpdate`, when the number of lights changes (lit materials), and for one object when it is the first of its kind with that material (skinned, instanced, batched, morphed) or the first in a scene whose fog or environment the material has not been drawn with. Each of those counts as one program (a transparent double-sided material as two), and an object whose materials (groups) need several gets them in one frame or waits. The others are hidden for that frame (`material.visible = false`, or the object's layers for a single object; neither changes a program) and get their turn in the next frames. Materials out of view are left alone (three.js does not draw them, and they keep casting shadows); when the camera turns to them, they come in `perFrame` at a time like the others. It also spreads first uploads: geometries and textures going to the GPU for the first time, `uploadBytesPerFrame` a frame (the first of each frame always goes; a material's turn brings its textures within the same limit, and a texture three turns out not to sample is not counted again). Light counts are kept per scene, so one budget can serve several scenes, and a budgeted render inside another (to a target, from `onBeforeRender`) keeps the outer frame's limits. Use it around moments that bring many new materials at once, typically behind a loading cover. It looks at objects as three.js is about to draw them (world matrices of this frame, LOD levels, array materials through their groups); a material that had its turn but was not drawn waits behind the others, and after three such turns is let be. With an `ArrayCamera` or in WebXR every object on the camera's layers counts as in view. It does not spread the scene's `overrideMaterial`, a light change in the very frame the budget starts, a new program for a reason three.js keeps no record of (tone mapping or colour space of a different render target, clipping planes), or, before the renderer has uploaded its first geometry, new geometries that already carry a dispose listener of your own. `warmScene` compiles a scene one program per frame by drawing it into its renderer's canvas, with only the material being compiled shown.
 
 ### GpuSweeper
 
@@ -110,7 +110,7 @@ sweeper.update(scene, deltaSeconds, extra?);  // every frame; extra = objects al
 sweeper.stats();                              // { tracked, disposed, pending }
 ```
 
-Every few seconds the sweeper notes the geometries and textures the scene uses: those of meshes and materials (shader uniforms too, also arrays and structs of them), `scene.background`, `scene.environment` and `scene.overrideMaterial`, and the textures three.js keeps on objects (bone, instancing-morph and batching textures, a spot light's `map`). One that has not been seen for `idleSeconds` is disposed. This is safe even if it comes back: three.js uploads it again on its next draw, so the worst case is one upload. A large batch (a whole level left behind) is disposed `disposePerUpdate` at a time, not in one frame. With `watch`, every geometry the renderer draws counts as in use, and meshes three.js draws outside the scene graph (the background's plane or box) are never swept.
+Every few seconds the sweeper notes the geometries and textures the scene uses: those of meshes and materials (shader uniforms too, also arrays and structs of them), `scene.background`, `scene.environment` and `scene.overrideMaterial`, and the textures three.js keeps on objects (bone, instancing-morph and batching textures, a spot light's `map`). One that has not been seen for `idleSeconds` is disposed. This is safe even if it comes back: three.js uploads it again on its next draw, so the worst case is one upload. A large batch (a whole level left behind) is disposed `disposePerUpdate` at a time, not in one frame; while it goes, whatever is drawn counts as in use at once with `watch`, and without it the scene is looked at again every quarter second, so something that comes back before its turn is kept. With `watch`, every geometry the renderer draws counts as in use, and meshes three.js draws outside the scene graph (the background's plane or box) are never swept.
 
 It sweeps geometries, canvas textures and large data textures, plus image textures if `images: true` (a good choice on phones) and any texture marked `userData.sweep = true`. It never sweeps render targets or cube textures, nor anything marked `userData.keep = true`.
 
@@ -132,7 +132,7 @@ s.position.set(x, y, z); s.scale.set(w, h, 1); s.center.set(0.5, 0); s.material.
 s.removeFromParent();
 ```
 
-All of a batch's sprites are drawn as one instanced quad, so the whole batch is one draw call. They look the way three.js draws a `Sprite`: the same billboarding, size, centre, colour, opacity, blending and fog. `BatchSprite` can stand in for `Sprite` in code that only moves and fades it. It does not support rotation, raycasting or parenting, and each batch can use at most two textures. The sprites are copied into the batch when `render()` updates the world matrices, before three.js uploads buffers, so each frame draws them where they are in that frame. Only buffers whose values changed are uploaded again, and a batch with one texture reads one texture per pixel.
+All of a batch's sprites are drawn as one instanced quad, so the whole batch is one draw call. They look the way three.js draws a `Sprite`: the same billboarding, size, centre, colour, opacity, blending and fog. `BatchSprite` can stand in for `Sprite` in code that only moves and fades it. It does not support rotation, raycasting or parenting, and each batch can use at most two textures. The sprites are copied into the batch when `render()` updates the world matrices, before three.js uploads buffers, so each frame draws them where they are in that frame. Only buffers whose values changed are uploaded again, and a batch with one texture reads one texture per pixel. Removing a sprite costs no search; the others keep their order.
 
 ### singlePassGlows
 
@@ -167,7 +167,7 @@ In r186 and earlier, `applyBoneTransform` spreads a `Vector3` (`_baseVector.set(
 const remove = preventPullToRefresh({ onHold?, decidePx = 3 });
 ```
 
-The guard holds back (`preventDefault`) any drag that nothing under the finger can scroll in that direction, so the page itself never moves. Panels and lists that can scroll still scroll. Taps, joysticks, text fields and pointer handlers are not affected. Use it as `if (isAppleTouch()) preventPullToRefresh()`.
+The guard holds back (`preventDefault`) any drag that nothing under the finger can scroll in that direction, so the page itself never moves. It reads the layout only once a touch starts to move, and only for elements styled to scroll, so taps and drags over the game canvas force no layout. Panels and lists that can scroll still scroll. Taps, joysticks, text fields and pointer handlers are not affected. Use it as `if (isAppleTouch()) preventPullToRefresh()`.
 
 ## Things to know
 
@@ -186,7 +186,7 @@ npm run demo                              # the visual demo; /selftest.html runs
 npm run build
 ```
 
-The browser self-tests check each claim against a control. Without the keeper both programs are linked again; with it both are reused. Without the guard the loss gap throws a `TypeError`; with it nothing throws. Point lights in a loop give the same pixels as three's code. A batch of 100 sprites is 1 draw call while 100 `Sprite`s are 100. A double-sided glow is 1 draw while glass is 2. The budget compiles at most 2 programs a frame. A mesh drawn and dropped between two looks is still freed when the sweeper watches the renderer.
+The browser self-tests check each claim against a control. Without the keeper both programs are linked again; with it both are reused. Without the guard the loss gap throws a `TypeError`; with it nothing throws. Point lights in a loop give the same pixels as three's code. A batch of 100 sprites is 1 draw call while 100 `Sprite`s are 100. A double-sided glow is 1 draw while glass is 2. The budget compiles at most 2 programs a frame, also when a light is added or a material meets an instanced mesh, and uploads at most its byte limit of new geometries and textures. A mesh drawn and dropped between two looks is still freed when the sweeper watches the renderer, and one that comes back while its batch is disposed is kept.
 
 ## License
 

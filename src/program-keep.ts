@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { listenerOnAll, recordDisposeListeners } from './internal.js';
 
 /**
  * Why this exists
@@ -30,6 +31,9 @@ import * as THREE from 'three';
  * hitch: a sweep lets go of `releasePerSweep` at most, and only `releaseIdle()` (meant for behind a loading cover)
  * lets go of all of them in one go. A program counts as idle from the moment its last material lets go of it, even when
  * that happens between two sweeps.
+ *
+ * The renderer's dispose handler is learned from the first material three compiles after the keeper starts, so the
+ * keeper makes no program of its own. Programs linked before that are held from then on.
  *
  * This relies on three.js internals (`renderer.info.programs`, `renderer.properties`, program `usedTimes`). They have
  * been stable for many releases; if they are missing the keeper turns itself off (`stats().on === false`).
@@ -221,6 +225,8 @@ export class ProgramKeeper {
   private tail: Prog | undefined;
   private release: Listener | null = null;
   private sweptAt = 0;
+  /** Programs there before the keeper (not counted as made); dropped at the first hold. */
+  private atStart: Set<Prog> | null;
   private made = 0;
   private freed = 0;
   private on = false;
@@ -239,8 +245,9 @@ export class ProgramKeeper {
     this.idleMs = options.idleMs ?? 10 * 60_000;
     this.sweepMs = options.sweepMs ?? 2000;
     this.releasePerSweep = Math.max(1, options.releasePerSweep ?? 8);
-    this.release = this.grabDisposeHandler();
-    if (!this.release || !Array.isArray(programsOf(renderer))) return;
+    const list = programsOf(renderer);
+    this.atStart = new Set(list ?? []);
+    if (!Array.isArray(list) || typeof propsOf(renderer)?.get !== 'function') return;
     this.on = true;
     if (options.keepShaderSources !== false) this.sources = keepShaderSources(renderer, options.maxShaderSources ?? 64);
     // Every draw and compile with this renderer, whoever calls it (post-processing passes, warm-ups): a program made
@@ -249,11 +256,12 @@ export class ProgramKeeper {
     const self = this;
     // (fixed parameters rather than ...rest: no array per call)
     this.wrappedRender = function (this: THREE.WebGLRenderer, scene: THREE.Object3D, camera: THREE.Camera) {
-      render.call(this, scene, camera);
+      if (self.release || !self.on) render.call(this, scene, camera);
+      else self.learning(() => render.call(this, scene, camera));
       self.tick();
     } as Render;
     this.wrappedCompile = function (this: THREE.WebGLRenderer, scene: THREE.Object3D, camera: THREE.Camera, targetScene?: THREE.Scene | null) {
-      const out = compile.call(this, scene, camera, targetScene);
+      const out = self.release || !self.on ? compile.call(this, scene, camera, targetScene) : self.learning(() => compile.call(this, scene, camera, targetScene));
       self.tick();
       return out;
     } as Compile;
@@ -262,23 +270,25 @@ export class ProgramKeeper {
     this.tick();
   }
 
-  /** The renderer's own material-dispose handler, as a material it has compiled receives it. */
-  private grabDisposeHandler(): Listener | null {
-    const m = new THREE.MeshBasicMaterial(), geo = new THREE.BufferGeometry();
-    let fn: Listener | null = null;
-    const add = m.addEventListener;
-    m.addEventListener = function (this: THREE.MeshBasicMaterial, type: string, l: Listener) {
-      if (type === 'dispose') fn = l;
-      return add.call(this, type as never, l as never);
-    } as typeof m.addEventListener;
+  /**
+   * Runs a draw or compile while watching for the renderer's material-dispose handler: three adds it to a material the
+   * moment it first compiles it, together with the material's program map.
+   */
+  private learning<T>(run: () => T): T {
+    const seen: [object, unknown][] = [];
+    const props = propsOf(this.renderer);
+    const mapOf = (m: object) => (props.has ? (props.has(m) ? props.get(m).programs : undefined) : props.get(m).programs);
+    // only materials this renderer has no program map for yet: three adds its handler right before it makes one (another
+    // renderer compiling a material this one already has would otherwise pass for it)
+    const stop = recordDisposeListeners(THREE.Material.prototype, seen, (m) => !(mapOf(m) instanceof Map));
     try {
-      this.renderer.compile(new THREE.Mesh(geo, m), new THREE.PerspectiveCamera());
-    } catch {
-      fn = null;
+      return run();
+    } finally {
+      stop();
+      // the renderer's handler is on every material it gave a program map; the shadow map's own listener (on
+      // alpha-tested casters) is not on the depth materials it makes, which got one too
+      this.release = listenerOnAll(seen, (m) => mapOf(m) instanceof Map) as Listener | null;
     }
-    m.dispose();
-    geo.dispose();
-    return fn;
   }
 
   private hold(p: Prog, props: Props) {
@@ -307,7 +317,7 @@ export class ProgramKeeper {
 
   /** Runs after each draw and compile: holds new programs (cheap when there are none) and now and then lets idle ones go. */
   tick(): void {
-    if (!this.on) return;
+    if (!this.on || !this.release) return;
     const list = programsOf(this.renderer);
     if (!list) return;
     const n = list.length, tail = list[n - 1];
@@ -319,7 +329,13 @@ export class ProgramKeeper {
         const first = this.list === null;
         this.holds.clear();
         this.list = list;
-        if (first) for (const p of list) this.hold(p, props);
+        if (first) {
+          for (const p of list) {
+            this.hold(p, props);
+            if (!this.atStart?.has(p)) this.made++;
+          }
+        }
+        this.atStart = null;
       } else if (n > this.n && this.n > 0 && list[this.n - 1] === this.tail) {
         // only new programs at the end (three removes one by moving the last into its place, which moves the tail)
         from = this.n;

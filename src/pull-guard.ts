@@ -14,6 +14,9 @@
  * the page itself never moves. Panels and lists that can scroll still scroll; taps, joysticks, text fields, sliders and
  * every pointer handler are untouched (they never needed the page to move).
  *
+ * The guard reads the page's layout only when a touch starts to move, and only for elements styled to scroll: a tap
+ * reads nothing, and a drag over a canvas reads only computed styles (no forced layout while the game draws).
+ *
  * Typical use: `if (isAppleTouch()) preventPullToRefresh()`.
  */
 
@@ -28,17 +31,28 @@ type Scroller = { el: Element; x: boolean; y: boolean };
 
 const EDITABLE = 'input, textarea, select, [contenteditable=""], [contenteditable="true"]';
 
-/** The elements from the finger up to the page that can scroll, and along which axis. */
-function scrollersOf(t: EventTarget | null): Scroller[] {
-  const out: Scroller[] = [];
+const scrolls = (overflow: string) => overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay';
+
+/** The elements from the finger up to the page (as the touch started; reads no layout). */
+function chainOf(t: EventTarget | null, out: Element[]) {
+  out.length = 0;
   let el: Element | null = t instanceof Element ? t : t instanceof Node ? t.parentElement : null;
   const root = document.documentElement, body = document.body;
-  for (; el && el !== root && el !== body; el = el.parentElement) {
-    const x = el.scrollWidth > el.clientWidth + 1, y = el.scrollHeight > el.clientHeight + 1;
-    if (!x && !y) continue;
+  for (; el && el !== root && el !== body; el = el.parentElement) out.push(el);
+}
+
+/**
+ * Those of `chain` that can scroll, and along which axis. Styles first: only an element styled to scroll has its sizes
+ * read (reading sizes makes the browser lay the page out first).
+ */
+function scrollersOf(chain: Element[]): Scroller[] {
+  const out: Scroller[] = [];
+  for (const el of chain) {
     const s = getComputedStyle(el);
-    const sx = x && (s.overflowX === 'auto' || s.overflowX === 'scroll');
-    const sy = y && (s.overflowY === 'auto' || s.overflowY === 'scroll');
+    const ox = scrolls(s.overflowX), oy = scrolls(s.overflowY);
+    if (!ox && !oy) continue;
+    const sx = ox && el.scrollWidth > el.clientWidth + 1;
+    const sy = oy && el.scrollHeight > el.clientHeight + 1;
     if (sx || sy) out.push({ el, x: sx, y: sy });
   }
   return out;
@@ -68,7 +82,9 @@ export function preventPullToRefresh(options: PullGuardOptions = {}): () => void
   const decidePx = options.decidePx ?? 3;
   let x0 = 0;
   let y0 = 0;
-  let scrollers: Scroller[] = [];
+  /** What can scroll under the finger: looked up at the touch's first move (null until then). */
+  let scrollers: Scroller[] | null = null;
+  const chain: Element[] = [];
   /** This touch's verdict: undefined until decided, then true = held back. */
   let hold: boolean | undefined;
   let target: Element | null = null;
@@ -82,12 +98,13 @@ export function preventPullToRefresh(options: PullGuardOptions = {}): () => void
     x0 = t.clientX;
     y0 = t.clientY;
     hold = undefined;
-    scrollers = [];
+    scrollers = null;
+    chain.length = 0;
     try {
       target = e.target instanceof Element ? e.target : null;
       // a text field or a slider handles its own drag
       if (target?.closest(EDITABLE)) hold = false;
-      else scrollers = scrollersOf(e.target);
+      else chainOf(e.target, chain);
     } catch {
       hold = false;
     }
@@ -99,6 +116,14 @@ export function preventPullToRefresh(options: PullGuardOptions = {}): () => void
       const dx = t.clientX - x0, dy = t.clientY - y0;
       const m = Math.max(Math.abs(dx), Math.abs(dy));
       if (!m) return;
+      if (!scrollers) {
+        try {
+          scrollers = scrollersOf(chain);
+        } catch {
+          hold = false;
+          return;
+        }
+      }
       // nothing here scrolls at all: decided at the first move; otherwise once the drag has a direction
       if (scrollers.length && m < decidePx) return;
       hold = !scrollers.length || !canScroll(scrollers, dx, dy);

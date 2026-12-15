@@ -19,6 +19,14 @@ Lag fixes (found in two performance reviews with GPT-6.3 Astra, the second one o
 - `touchRecent` moves an entry to the end without walking the whole map first. (Loop over a copy of the keys if you touch entries while looping.)
 - `guardContextLoss`, `keepPrograms`: their `render` / `compile` wrappers no longer build an argument array per call, and a disposed guard that something else wrapped stays inert. `GpuSweeper` and `keepShaderSources` put prototype methods back only if nothing wrapped them since.
 
+Remaining lag fixes:
+
+- `CompileBudget` also spreads first uploads: geometries and textures going to the GPU for the first time, `uploadBytesPerFrame` (new option, default 4 MiB) a frame. It also spreads programs three.js makes again for a material that already has one: after `needsUpdate`, when the number of lights changes, when an object is the first skinned, instanced, batched or morphed one of a material, and when the material is first drawn with a scene's fog or environment. Each of those counts as one program (a transparent double-sided material as two), and a material's turn brings its new textures within the upload limit (shader uniforms, struct members included). Before, all of those came in one frame. Light counts are kept per scene, and a budgeted render inside another render keeps the outer frame's limits. Materials out of view are no longer hidden, so they keep casting shadows. Call `before()` / `after()` also while the budget is not running: that is how it learns which geometries the renderer has uploaded.
+- `keepPrograms` no longer links a program of its own at start: it learns three.js's material dispose handler from the first materials three.js compiles (the listener on all of them, so the shadow map's listener on alpha-tested casters is never taken for it).
+- `GpuSweeper` looks again before each part of a large batch it disposes (every quarter second, and with `watch` at every draw, textures included), so something that comes back while it waits is kept instead of disposed and uploaded again.
+- `SpriteBatch` removes a sprite without searching its list (the others keep their order).
+- `preventPullToRefresh` reads the layout only once a touch moves, and only for elements styled to scroll: taps and drags over the canvas force no layout.
+
 ## 0.1.0 (2026-12-05)
 
 First version, taken from the three.js code of You and Me Level Up:

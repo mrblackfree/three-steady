@@ -32,6 +32,8 @@ export class BatchSprite implements SpriteLike {
   readonly scale = new THREE.Vector3(1, 1, 1);
   readonly center = new THREE.Vector2(0.5, 0.5);
   visible = true;
+  /** @internal In its batch's list (false before it got a place, and once removed). */
+  _listed = false;
   /** The instance's own colour and opacity, named like a SpriteMaterial's so code that set those keeps working. */
   readonly material: { opacity: number; color: THREE.Color; dispose(): void };
   constructor(readonly batch: SpriteBatch, readonly texture: 0 | 1, color: THREE.ColorRepresentation, opacity: number) {
@@ -107,6 +109,8 @@ export interface SpriteBatchOptions {
 export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial> {
   readonly capacity: number;
   private list: BatchSprite[] = [];
+  /** Sprites removed but still in `list`: the next copy packs the list (removing one costs no search). */
+  private removed = 0;
   private pos: THREE.InstancedBufferAttribute;
   private scl: THREE.InstancedBufferAttribute;
   private misc: THREE.InstancedBufferAttribute;
@@ -181,19 +185,33 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
   /** A new sprite in this batch, 1 × 1 in size like a new `THREE.Sprite`. */
   addSprite(color: THREE.ColorRepresentation = 0xffffff, opacity = 1, texture: 0 | 1 = 0): BatchSprite {
     const s = new BatchSprite(this, texture, color, opacity);
-    if (this.list.length < this.capacity) this.list.push(s);
+    if (this.size < this.capacity) {
+      if (this.removed > 64 && this.removed * 2 > this.list.length) this.pack();
+      this.list.push(s);
+      s._listed = true;
+    }
     return s;
   }
 
-  /** Takes a sprite out of the batch (same as `sprite.removeFromParent()`). */
+  /** Takes a sprite out of the batch (same as `sprite.removeFromParent()`). The others keep their order. */
   removeSprite(sprite: BatchSprite): void {
-    const i = this.list.indexOf(sprite);
-    if (i >= 0) this.list.splice(i, 1);
+    if (sprite.batch !== this || !sprite._listed) return;
+    sprite._listed = false;
+    this.removed++;
   }
 
   /** Sprites in the batch (shown or not). */
   get size(): number {
-    return this.list.length;
+    return this.list.length - this.removed;
+  }
+
+  /** Drops removed sprites from the list, keeping the order of the others. */
+  private pack() {
+    const list = this.list;
+    let w = 0;
+    for (let i = 0; i < list.length; i++) if (list[i]._listed) list[w++] = list[i];
+    list.length = w;
+    this.removed = 0;
   }
 
   /**
@@ -205,6 +223,7 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
     let n = 0;
     // bit per buffer: 1 position, 2 scale, 4 centre and texture, 8 colour and opacity
     let dirty = 0;
+    if (this.removed) this.pack();
     for (const s of this.list) {
       const m = s.material;
       if (!s.visible || m.opacity <= 0.002) continue;
@@ -232,7 +251,9 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
 
   /** Frees the batch's geometry and material (not the textures, which you own). */
   override dispose(): void {
+    for (const sprite of this.list) sprite._listed = false;
     this.list = [];
+    this.removed = 0;
     this.geometry.dispose();
     this.material.dispose();
     // three r187+ has Object3D.dispose (it fires a 'dispose' event); older versions do not

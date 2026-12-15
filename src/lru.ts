@@ -13,6 +13,9 @@
 /**
  * Marks `key` as just used and drops the oldest entries past `capacity`.
  *
+ * The entry is moved to the end of the map, so do not call it for entries of the map while looping over that same map:
+ * the loop would meet the moved entry again, forever. Loop over a copy (`[...map.keys()]`) instead.
+ *
  * @param isDone  only entries for which this returns true are dropped (for example: skip models still loading).
  * @param onDrop  called for each dropped entry, to release what you made from it.
  * @returns the entries dropped.
@@ -20,13 +23,9 @@
 export function touchRecent<K, V>(map: Map<K, V>, key: K, capacity: number, isDone?: (value: V) => boolean, onDrop?: (key: K, value: V) => void): number {
   const value = map.get(key);
   if (value === undefined && !map.has(key)) return 0;
-  // already the newest: nothing moves (the common case, a body asking for its own model again)
-  let last: K | undefined;
-  for (const k of map.keys()) last = k;
-  if (last !== key) {
-    map.delete(key);
-    map.set(key, value as V);
-  }
+  // to the end: O(1), where finding out whether it is already last would mean walking the whole map
+  map.delete(key);
+  map.set(key, value as V);
   let dropped = 0;
   if (map.size <= capacity) return 0;
   for (const [k, v] of map) {

@@ -11,19 +11,27 @@ import * as THREE from 'three';
  *
  * What the sweeper does
  * ---------------------
- * Every few seconds it notes the geometries and textures that the scene (and any extra roots you pass) still uses,
- * including the scene's `background` and `environment`.
- * One that has not been seen for `idleSeconds` is disposed. That is safe even if the object comes back later: three
- * uploads it again on its next draw (the arrays and images stay in memory), so the worst case is one upload, as when
- * it was first drawn.
+ * Every few seconds it notes the geometries and textures that the scene (and any extra roots you pass) still uses:
+ * those of meshes and their materials (shader uniforms included, also arrays and structs of them), the scene's
+ * `background`, `environment` and `overrideMaterial`, and the textures three keeps on objects (bone, instancing-morph
+ * and batching textures, a spot light's `map`). One that has not been seen for `idleSeconds` is disposed. That is
+ * safe even if the object comes back later: three uploads it again on its next draw (the arrays and images stay in
+ * memory), so the worst case is one upload, as when it was first drawn. A large batch of them (a whole level left
+ * behind) is disposed a few per update (`disposePerUpdate`), not all in one frame.
  *
  * With {@link GpuSweeper.watch}, what the renderer uploads between two looks is noted too (a body that appeared and
- * disappeared within seconds, an effect), so it is not missed.
+ * disappeared within seconds, an effect), so it is not missed, and every geometry the renderer draws counts as in use.
+ * Meshes three draws that are in no scene graph (the background's plane or box) are never swept: three uploads their
+ * geometry only once.
+ *
+ * Something that comes back while it waits for its turn may still be disposed and is then uploaded once more, as if
+ * it had come back right after the look.
  *
  * Which textures are swept: canvas textures, data textures (except small ones such as bone textures) and textures
  * you mark with `texture.userData.sweep = true`; with `images: true` also image textures (`HTMLImageElement`,
  * `ImageBitmap`), which three uploads again from the decoded image. Render targets and cube textures are never swept.
- * A geometry or texture with `userData.keep = true` is never disposed.
+ * A geometry or texture with `userData.keep = true` is never disposed; use it for anything whose CPU copy you freed
+ * after upload (an attribute's `onUpload` that drops its array, a closed `ImageBitmap`): three could not upload it again.
  */
 
 export interface GpuSweeperOptions {
@@ -35,6 +43,8 @@ export interface GpuSweeperOptions {
   images?: boolean;
   /** Your own say on which textures may be swept; runs after the built-in exclusions (render targets, cube maps). */
   sweepable?: (texture: THREE.Texture) => boolean;
+  /** Most geometries and textures disposed in one update; the rest wait for the next updates. Default 24. */
+  disposePerUpdate?: number;
 }
 
 export interface GpuSweeperStats {
@@ -42,9 +52,41 @@ export interface GpuSweeperStats {
   tracked: number;
   /** Disposed by the sweeper since it was created. */
   disposed: number;
+  /** Unseen for `idleSeconds` and waiting for their turn to be disposed. */
+  pending: number;
 }
 
 type Resource = THREE.BufferGeometry | THREE.Texture;
+type Render = THREE.WebGLRenderer['render'];
+type Draw = THREE.WebGLRenderer['renderBufferDirect'];
+interface Watch {
+  render: Render;
+  draw: Draw;
+  wrapped?: Render;
+  wrappedDraw?: Draw;
+  /** False after dispose(): a wrapper that something else wrapped since stays in the chain, doing nothing. */
+  live: boolean;
+}
+/** What the sweeper reads on an object, a scene or a light. */
+type Holder = THREE.Object3D & {
+  isScene?: boolean;
+  background?: unknown;
+  environment?: unknown;
+  overrideMaterial?: THREE.Material | null;
+  geometry?: THREE.BufferGeometry;
+  material?: THREE.Material | THREE.Material[];
+  skeleton?: { boneTexture?: unknown };
+  isInstancedMesh?: boolean;
+  morphTexture?: unknown;
+  isBatchedMesh?: boolean;
+  _matricesTexture?: unknown;
+  _indirectTexture?: unknown;
+  _colorsTexture?: unknown;
+  isLight?: boolean;
+  map?: unknown;
+  customDepthMaterial?: THREE.Material;
+  customDistanceMaterial?: THREE.Material;
+};
 
 /** Texture slots that materials keep textures in. */
 const SLOTS = ['map', 'normalMap', 'emissiveMap', 'alphaMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'bumpMap', 'specularMap', 'gradientMap', 'lightMap', 'displacementMap', 'envMap', 'matcap',
@@ -56,13 +98,14 @@ const SLOTS = ['map', 'normalMap', 'emissiveMap', 'alphaMap', 'roughnessMap', 'm
 let drawing: GpuSweeper | null = null;
 let hookUsers = 0;
 let originalAdd: ((this: unknown, type: string, fn: unknown) => void) | null = null;
+let hookFn: unknown = null;
 
 function hook() {
   if (hookUsers++ > 0) return;
   const P = THREE.EventDispatcher.prototype as unknown as { addEventListener: (this: unknown, type: string, fn: unknown) => void };
   const add = (originalAdd = P.addEventListener);
   // three puts a 'dispose' listener on each geometry and texture the moment it uploads it: that is where we see it.
-  P.addEventListener = function (this: unknown, type: string, fn: unknown) {
+  P.addEventListener = (hookFn = function (this: unknown, type: string, fn: unknown) {
     const s = drawing;
     if (s && type === 'dispose') {
       drawing = null;
@@ -73,12 +116,16 @@ function hook() {
       }
     }
     return add.call(this, type, fn);
-  };
+  });
 }
 function unhook() {
   if (--hookUsers > 0 || !originalAdd) return;
-  (THREE.EventDispatcher.prototype as unknown as { addEventListener: unknown }).addEventListener = originalAdd;
+  const P = THREE.EventDispatcher.prototype as unknown as { addEventListener: unknown };
+  // put back only if nothing wrapped it since; otherwise ours stays in the chain, passing straight through
+  // (`drawing` is null outside a watched render)
+  if (P.addEventListener === hookFn) P.addEventListener = originalAdd;
   originalAdd = null;
+  hookFn = null;
 }
 
 /** Disposes geometries and textures your scene stopped using. See the notes at the top of this file. */
@@ -87,20 +134,31 @@ export class GpuSweeper {
   private readonly idle: number;
   private readonly images: boolean;
   private readonly sweepable?: (texture: THREE.Texture) => boolean;
+  private readonly perUpdate: number;
   private seen = new Map<Resource, number>();
   private clock = 0;
   private next: number;
   private disposed = 0;
+  /** Unseen for idleSeconds at a look; disposed a few per update, in the order they were found. */
+  private queue: (Resource | null)[] = [];
+  private head = 0;
+  private readonly queued = new Set<Resource>();
   /** Other scenes the watched renderer drew since the last look (a mini-game's scene, a second view). */
   private drawn = new Set<THREE.Object3D>();
-  private watched = new Map<THREE.WebGLRenderer, { render: THREE.WebGLRenderer['render']; wrapped: THREE.WebGLRenderer['render'] }>();
+  private watched = new Map<THREE.WebGLRenderer, Watch>();
+  /** Geometries of meshes three draws outside the scene graph: never swept. */
+  private readonly pinned = new WeakSet<Resource>();
   private readonly forget: (this: Resource) => void;
+  /** Materials already looked through during the current look (a material shared by many meshes is read once). */
+  private readonly mats = new Set<THREE.Material>();
+  private readonly see = (o: THREE.Object3D) => this.seeObject(o as Holder);
 
   constructor(options: GpuSweeperOptions = {}) {
     this.every = options.everySeconds ?? 6;
     this.idle = options.idleSeconds ?? 75;
     this.images = options.images ?? false;
     this.sweepable = options.sweepable;
+    this.perUpdate = Math.max(1, options.disposePerUpdate ?? 24);
     this.next = this.every;
     const seen = this.seen;
     // Disposed by its owner meanwhile: forgotten at once.
@@ -112,14 +170,18 @@ export class GpuSweeper {
   }
 
   /**
-   * Also notes what `renderer` uploads while it draws, between two looks through the scene. Draws by other renderers
-   * are left alone. Scenes this renderer draws besides the one passed to {@link update} count as in use too.
+   * Also notes what `renderer` uploads while it draws, between two looks through the scene, and counts every geometry
+   * it draws as in use. Draws by other renderers are left alone. Scenes this renderer draws besides the one passed to
+   * {@link update} count as in use too.
    */
   watch(renderer: THREE.WebGLRenderer): this {
     if (this.watched.has(renderer)) return this;
     hook();
-    const render = renderer.render, self = this;
-    const wrapped = function (this: THREE.WebGLRenderer, scene: THREE.Object3D, camera: THREE.Camera) {
+    const self = this;
+    const w: Watch = { render: renderer.render, draw: renderer.renderBufferDirect, live: true };
+    const render = w.render, draw = w.draw;
+    w.wrapped = function (this: THREE.WebGLRenderer, scene: THREE.Object3D, camera: THREE.Camera) {
+      if (!w.live) return render.call(this, scene, camera);
       if (self.drawn.size < 64) self.drawn.add(scene);
       const was = drawing;
       drawing = self;
@@ -128,15 +190,37 @@ export class GpuSweeper {
       } finally {
         drawing = was;
       }
-    } as THREE.WebGLRenderer['render'];
-    renderer.render = wrapped;
-    this.watched.set(renderer, { render, wrapped });
+    } as Render;
+    // Every draw call of this renderer, shadow passes included, and three's own meshes that are in no scene graph
+    // (the background's plane or box): a geometry drawn now is in use now. One map look-up per draw.
+    w.wrappedDraw = function (
+      this: THREE.WebGLRenderer,
+      camera: Parameters<Draw>[0],
+      scene: Parameters<Draw>[1],
+      geometry: Parameters<Draw>[2],
+      material: Parameters<Draw>[3],
+      object: Parameters<Draw>[4],
+      group: Parameters<Draw>[5],
+    ) {
+      if (w.live) {
+        const at = self.seen.get(geometry);
+        if (at !== undefined) {
+          // a mesh of three's own (the background's plane or box): three uploads its geometry once, when it makes it
+          if (object.parent === null && scene !== null && object !== scene) self.pin(geometry);
+          else if (at !== self.clock) self.seen.set(geometry, self.clock);
+        }
+      }
+      return draw.call(this, camera, scene, geometry, material, object, group);
+    } as Draw;
+    renderer.render = w.wrapped;
+    renderer.renderBufferDirect = w.wrappedDraw;
+    this.watched.set(renderer, w);
     return this;
   }
 
   /** @internal Called from the upload hook. */
   noteUpload(r: Resource, listener: unknown): void {
-    if (listener === this.forget) return;
+    if (listener === this.forget || this.pinned.has(r)) return;
     const g = r as THREE.BufferGeometry, t = r as THREE.Texture;
     if (g.isBufferGeometry || (t.isTexture && this.owns(t) && !small(t))) this.mark(r);
   }
@@ -154,84 +238,153 @@ export class GpuSweeper {
     return typeof HTMLImageElement !== 'undefined' && img instanceof HTMLImageElement;
   }
 
+  private pin(r: Resource) {
+    this.pinned.add(r);
+    this.seen.delete(r);
+    r.removeEventListener('dispose', this.forget as never);
+  }
+
   private mark(r: Resource) {
     if (!this.seen.has(r)) r.addEventListener('dispose', this.forget as never);
     this.seen.set(r, this.clock);
   }
 
   private note(scene: THREE.Object3D, extra?: Iterable<THREE.Object3D>) {
-    // a material shared by many meshes is looked through once
-    const mats = new Set<THREE.Material>();
-    const see = (o: THREE.Object3D) => {
-      // a scene's background and environment are drawn without a mesh in the graph (the environment through a
-      // PMREM map that three makes again whenever its source is disposed)
-      const sc = o as THREE.Scene;
-      if (sc.isScene) {
-        for (const t of [sc.background, sc.environment] as unknown[]) if (t && (t as THREE.Texture).isTexture && this.owns(t as THREE.Texture)) this.mark(t as THREE.Texture);
-      }
-      const g = (o as THREE.Mesh).geometry as THREE.BufferGeometry | undefined;
-      if (g?.isBufferGeometry) this.mark(g);
-      const mat = (o as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
-      if (!mat) return;
-      for (const m of Array.isArray(mat) ? mat : [mat]) {
-        if (!m || mats.has(m)) continue;
-        mats.add(m);
-        for (const k of SLOTS) {
-          const t = (m as unknown as Record<string, THREE.Texture | null | undefined>)[k];
-          if (t && t.isTexture && this.owns(t)) this.mark(t);
-        }
-        // a shader material's own textures are in use too
-        const u = (m as THREE.ShaderMaterial).uniforms;
-        if (u) for (const k in u) {
-          const v = u[k]?.value as THREE.Texture | THREE.Texture[] | null | undefined;
-          if (!v) continue;
-          if (Array.isArray(v)) {
-            for (const t of v) if (t && (t as THREE.Texture).isTexture && this.owns(t)) this.mark(t);
-          } else if ((v as THREE.Texture).isTexture && this.owns(v as THREE.Texture)) this.mark(v as THREE.Texture);
-        }
-      }
-    };
-    scene.traverse(see);
-    for (const s of this.drawn) if (s !== scene) s.traverse(see);
+    this.mats.clear();
+    scene.traverse(this.see);
+    for (const s of this.drawn) if (s !== scene) s.traverse(this.see);
     this.drawn.clear();
-    if (extra) for (const o of extra) o.traverse(see);
+    if (extra) for (const o of extra) o.traverse(this.see);
+    this.mats.clear();
+  }
+
+  private seeObject(x: Holder) {
+    if (x.isScene) {
+      // drawn without a mesh in the graph (the environment through a PMREM map that three makes again whenever its
+      // source is disposed)
+      this.seeTexture(x.background);
+      this.seeTexture(x.environment);
+      if (x.overrideMaterial) this.seeMaterial(x.overrideMaterial);
+    }
+    const g = x.geometry;
+    if (g?.isBufferGeometry) this.mark(g);
+    // textures three keeps on the object itself and binds when it draws it
+    if (x.skeleton) this.seeTexture(x.skeleton.boneTexture);
+    if (x.isInstancedMesh) this.seeTexture(x.morphTexture);
+    if (x.isBatchedMesh) {
+      this.seeTexture(x._matricesTexture);
+      this.seeTexture(x._indirectTexture);
+      this.seeTexture(x._colorsTexture);
+    }
+    if (x.isLight) this.seeTexture(x.map);
+    // the shadow pass draws with these
+    if (x.customDepthMaterial) this.seeMaterial(x.customDepthMaterial);
+    if (x.customDistanceMaterial) this.seeMaterial(x.customDistanceMaterial);
+    const mat = x.material;
+    if (!mat) return;
+    if (Array.isArray(mat)) {
+      for (const m of mat) if (m) this.seeMaterial(m);
+    } else this.seeMaterial(mat);
+  }
+
+  private seeTexture(t: unknown) {
+    if (t && (t as THREE.Texture).isTexture && this.owns(t as THREE.Texture)) this.mark(t as THREE.Texture);
+  }
+
+  private seeMaterial(m: THREE.Material) {
+    if (this.mats.has(m)) return;
+    this.mats.add(m);
+    const slots = m as unknown as Record<string, unknown>;
+    for (const k of SLOTS) this.seeTexture(slots[k]);
+    // a shader material's own textures are in use too
+    const u = (m as THREE.ShaderMaterial).uniforms;
+    if (u) for (const k in u) this.seeValue(u[k]?.value, 0);
+  }
+
+  /** A uniform's value: a texture, or an array or struct (plain object) holding textures, a few levels deep. */
+  private seeValue(v: unknown, depth: number) {
+    if (!v || typeof v !== 'object') return;
+    if ((v as THREE.Texture).isTexture) {
+      this.seeTexture(v);
+      return;
+    }
+    if (depth >= 3) return;
+    if (Array.isArray(v)) {
+      // an array of numbers (a float[] uniform) holds no texture; a sampler array may have gaps
+      if (v.length && typeof v[0] !== 'number') for (const e of v) if (e && typeof e === 'object') this.seeValue(e, depth + 1);
+    } else if (Object.getPrototypeOf(v) === Object.prototype) {
+      for (const k in v) this.seeValue((v as Record<string, unknown>)[k], depth + 1);
+    }
   }
 
   /**
-   * Call every frame with the frame's time step in seconds. Now and then it looks through `scene` and disposes what has
-   * been out of it for a while. `extra` lists objects that are alive but out of the scene graph for the moment (bodies
-   * you detach while far away, a pooled effect): their geometries and textures count as in use.
+   * Call every frame with the frame's time step in seconds. Now and then it looks through `scene`, and what has been
+   * out of it for a while is disposed over the next updates. `extra` lists objects that are alive but out of the scene
+   * graph for the moment (bodies you detach while far away, a pooled effect): their geometries and textures count as
+   * in use.
    */
   update(scene: THREE.Object3D, deltaSeconds: number, extra?: Iterable<THREE.Object3D> | (() => Iterable<THREE.Object3D>)): void {
     this.clock += deltaSeconds;
-    if (this.clock < this.next) return;
-    this.next = this.clock + this.every;
-    this.note(scene, typeof extra === 'function' ? extra() : extra);
-    for (const [r, at] of this.seen) {
-      if (this.clock - at < this.idle) continue;
+    if (this.clock >= this.next) {
+      this.next = this.clock + this.every;
+      this.note(scene, typeof extra === 'function' ? extra() : extra);
+      for (const [r, at] of this.seen) {
+        if (this.clock - at >= this.idle && !this.queued.has(r)) {
+          this.queued.add(r);
+          this.queue.push(r);
+        }
+      }
+    }
+    if (this.head < this.queue.length) this.drain();
+  }
+
+  /** Disposes up to `disposePerUpdate` waiting resources that are still out of use. */
+  private drain() {
+    const q = this.queue;
+    let budget = this.perUpdate;
+    while (budget > 0 && this.head < q.length) {
+      const r = q[this.head]!;
+      // the slot lets go of it at once (the queue itself may live on for a while)
+      q[this.head++] = null;
+      this.queued.delete(r);
+      const at = this.seen.get(r);
+      // drawn or seen again since, or disposed by its owner meanwhile
+      if (at === undefined || this.clock - at < this.idle) continue;
       this.seen.delete(r);
       r.removeEventListener('dispose', this.forget as never);
-      if (!(r.userData as { keep?: boolean } | undefined)?.keep) {
-        r.dispose();
-        this.disposed++;
-      }
+      if ((r.userData as { keep?: boolean } | undefined)?.keep) continue;
+      r.dispose();
+      this.disposed++;
+      budget--;
+    }
+    if (this.head >= q.length) {
+      q.length = 0;
+      this.head = 0;
+    } else if (this.head >= 1024 && this.head * 2 >= q.length) {
+      q.splice(0, this.head);
+      this.head = 0;
     }
   }
 
   stats(): GpuSweeperStats {
-    return { tracked: this.seen.size, disposed: this.disposed };
+    return { tracked: this.seen.size, disposed: this.disposed, pending: this.queue.length - this.head };
   }
 
-  /** Stops tracking: renderers get their own `render` back, nothing more is disposed. */
+  /** Stops tracking: renderers get their own `render` and `renderBufferDirect` back, nothing more is disposed. */
   dispose(): void {
     for (const [r, w] of this.watched) {
+      w.live = false;
       if (r.render === w.wrapped) r.render = w.render;
+      if (r.renderBufferDirect === w.wrappedDraw) r.renderBufferDirect = w.draw;
       unhook();
     }
     this.watched.clear();
     for (const r of this.seen.keys()) r.removeEventListener('dispose', this.forget as never);
     this.seen.clear();
     this.drawn.clear();
+    this.queue = [];
+    this.head = 0;
+    this.queued.clear();
   }
 }
 

@@ -26,6 +26,11 @@ import * as THREE from 'three';
  * `idleMs` is disposed for real too (a kept material still holds its uniforms, textures included), and its program then
  * becomes an ordinary idle program.
  *
+ * When a program is let go, three deletes it and walks its whole vertex-array table for it, so many at once make a
+ * hitch: a sweep lets go of `releasePerSweep` at most, and only `releaseIdle()` (meant for behind a loading cover)
+ * lets go of all of them in one go. A program counts as idle from the moment its last material lets go of it, even when
+ * that happens between two sweeps.
+ *
  * This relies on three.js internals (`renderer.info.programs`, `renderer.properties`, program `usedTimes`). They have
  * been stable for many releases; if they are missing the keeper turns itself off (`stats().on === false`).
  */
@@ -37,6 +42,8 @@ export interface ProgramKeepOptions {
   idleMs?: number;
   /** How often idle programs are looked at, in ms. Default 2000. */
   sweepMs?: number;
+  /** Idle programs let go in one sweep at most (each one makes three walk its vertex-array table). Default 8. */
+  releasePerSweep?: number;
   /** Keep `ShaderMaterial` shader ids alive across dispose (see the notes above). Default true. */
   keepShaderSources?: boolean;
   /** Shader texts kept at most by `keepShaderSources`; past it, the text disposed longest ago is let go. Default 64. */
@@ -78,76 +85,125 @@ const programsOf = (r: THREE.WebGLRenderer) => (r.info as unknown as { programs:
 
 interface Kept {
   material: THREE.ShaderMaterial;
+  /** The renderer whose shader ids this entry holds. */
+  renderer: THREE.WebGLRenderer;
   /** performance.now() when a material with this shader text was last disposed. */
   at: number;
 }
 interface SourceKeep {
-  props: Props;
+  /** The renderers of the keepers using it (once per keeper). Their `properties` are read when needed: three makes new ones after a lost context. */
+  renderers: THREE.WebGLRenderer[];
   max: number;
-  /** One material per shader text, the text disposed longest ago first. */
+  /** Per renderer and shader text, one material that renderer drew, the text disposed longest ago first. */
   kept: Map<string, Kept>;
+  /** Entries per kept material (one drawn by two renderers holds the text for both). */
+  refs: Map<THREE.ShaderMaterial, number>;
   dispose: THREE.ShaderMaterial['dispose'];
-  users: number;
+  wrapper: THREE.ShaderMaterial['dispose'];
 }
 let sourceKeep: SourceKeep | null = null;
 
 const sourceKey = (m: THREE.ShaderMaterial) => m.vertexShader + '\n/*three-steady*/\n' + m.fragmentShader;
+const rendererIds = new WeakMap<THREE.WebGLRenderer, number>();
+let lastRendererId = 0;
+function rendererId(r: THREE.WebGLRenderer): number {
+  let id = rendererIds.get(r);
+  if (id === undefined) rendererIds.set(r, (id = ++lastRendererId));
+  return id;
+}
 
-/** Really disposes the material kept for `key`; its program is then an ordinary idle program. */
+/** True when `r` has a program for `m` (drew it, in its current context). */
+function drawnBy(r: THREE.WebGLRenderer, m: THREE.ShaderMaterial): boolean {
+  const props = propsOf(r);
+  return props.has!(m) && !!props.get(m).currentProgram;
+}
+
+/** Drops the entry for `key`; a material no entry needs any more is disposed for real, and its program is then an ordinary idle program. */
 function letGo(s: SourceKeep, key: string) {
   const k = s.kept.get(key);
   if (!k) return;
   s.kept.delete(key);
+  const n = (s.refs.get(k.material) ?? 1) - 1;
+  if (n > 0) {
+    s.refs.set(k.material, n);
+    return;
+  }
+  s.refs.delete(k.material);
   delete k.material.userData.threeSteadyKept;
   s.dispose.call(k.material);
 }
 
-function keepShaderSources(r: THREE.WebGLRenderer, max: number) {
+function keepShaderSources(r: THREE.WebGLRenderer, max: number): boolean {
+  if (typeof propsOf(r)?.has !== 'function') return false;
   if (sourceKeep) {
-    sourceKeep.users++;
-    return;
+    sourceKeep.renderers.push(r);
+    return true;
   }
-  const props = propsOf(r);
-  if (typeof props?.has !== 'function') return;
   const P = THREE.ShaderMaterial.prototype;
-  const s: SourceKeep = { props, max, kept: new Map(), dispose: P.dispose, users: 1 };
+  const s: SourceKeep = { renderers: [r], max, kept: new Map(), refs: new Map(), dispose: P.dispose, wrapper: P.dispose };
   sourceKeep = s;
-  P.dispose = function (this: THREE.ShaderMaterial) {
-    const key = sourceKey(this);
-    const k = s.kept.get(key);
-    if (k) {
-      // the text is in use again: it moves to the back of the line
-      s.kept.delete(key);
-      k.at = performance.now();
-      s.kept.set(key, k);
-      // the kept material itself, drawn again and disposed again, stays kept
-      if (k.material === this) return;
-    } else if (s.max > 0 && s.props.has!(this) && s.props.get(this).currentProgram) {
+  s.wrapper = P.dispose = function (this: THREE.ShaderMaterial) {
+    // released, but something wrapped dispose after us: pass straight through
+    if (sourceKeep !== s) return s.dispose.call(this);
+    // a kept material drawn again and disposed again stays kept
+    let keep = s.refs.has(this);
+    let text: string | null = null;
+    const now = performance.now();
+    for (const r of s.renderers) {
+      if (!drawnBy(r, this)) continue;
+      text ??= sourceKey(this);
+      const key = rendererId(r) + '\n' + text;
+      const k = s.kept.get(key);
+      if (k) {
+        // the text is in use again on r: it moves to the back of the line
+        s.kept.delete(key);
+        k.at = now;
+        s.kept.set(key, k);
+        if (k.material === this || drawnBy(r, k.material)) continue;
+        // kept before r lost its context, so it holds nothing there any more: this one takes over
+        letGo(s, key);
+      }
+      if (s.max <= 0) continue;
       // room for it: the text disposed longest ago goes
       while (s.kept.size >= s.max) letGo(s, s.kept.keys().next().value!);
-      s.kept.set(key, { material: this, at: performance.now() });
+      s.kept.set(key, { material: this, renderer: r, at: now });
+      s.refs.set(this, (s.refs.get(this) ?? 0) + 1);
+      keep = true;
+    }
+    if (keep) {
       this.userData.threeSteadyKept = true;
       return;
     }
     s.dispose.call(this);
   };
+  return true;
 }
 
-/** Lets go of the kept materials whose shader text no material has been disposed with for `idleMs`. */
-function trimShaderSources(now: number, idleMs: number) {
+/**
+ * Lets go of the kept materials whose shader text no material has been disposed with for `idleMs`; with `only`, of
+ * that renderer's entries only.
+ */
+function trimShaderSources(now: number, idleMs: number, only?: THREE.WebGLRenderer) {
   const s = sourceKeep;
   if (!s) return;
   for (const [key, k] of s.kept) {
     if (now - k.at < idleMs) break;
-    letGo(s, key);
+    if (!only || k.renderer === only) letGo(s, key);
   }
 }
 
-function releaseShaderSources() {
+function releaseShaderSources(r: THREE.WebGLRenderer) {
   const s = sourceKeep;
-  if (!s || --s.users > 0) return;
-  THREE.ShaderMaterial.prototype.dispose = s.dispose;
+  if (!s) return;
+  const i = s.renderers.indexOf(r);
+  if (i >= 0) s.renderers.splice(i, 1);
+  // the renderer's own entries go with its last keeper
+  if (!s.renderers.includes(r)) trimShaderSources(0, -Infinity, r);
+  if (s.renderers.length) return;
   for (const key of [...s.kept.keys()]) letGo(s, key);
+  const P = THREE.ShaderMaterial.prototype;
+  // put back only if nothing wrapped it since; otherwise ours stays in the chain and passes straight through
+  if (P.dispose === s.wrapper) P.dispose = s.dispose;
   sourceKeep = null;
 }
 
@@ -176,28 +232,28 @@ export class ProgramKeeper {
   private readonly maxIdle: number;
   private readonly idleMs: number;
   private readonly sweepMs: number;
+  private readonly releasePerSweep: number;
 
   constructor(private readonly renderer: THREE.WebGLRenderer, options: ProgramKeepOptions = {}) {
     this.maxIdle = options.maxIdle ?? 96;
     this.idleMs = options.idleMs ?? 10 * 60_000;
     this.sweepMs = options.sweepMs ?? 2000;
+    this.releasePerSweep = Math.max(1, options.releasePerSweep ?? 8);
     this.release = this.grabDisposeHandler();
     if (!this.release || !Array.isArray(programsOf(renderer))) return;
     this.on = true;
-    if (options.keepShaderSources !== false) {
-      keepShaderSources(renderer, options.maxShaderSources ?? 64);
-      this.sources = true;
-    }
+    if (options.keepShaderSources !== false) this.sources = keepShaderSources(renderer, options.maxShaderSources ?? 64);
     // Every draw and compile with this renderer, whoever calls it (post-processing passes, warm-ups): a program made
     // there is held before anything can dispose its material.
     const render = (this.render = renderer.render), compile = (this.compile = renderer.compile);
     const self = this;
-    this.wrappedRender = function (this: THREE.WebGLRenderer, ...a: Parameters<Render>) {
-      render.apply(this, a);
+    // (fixed parameters rather than ...rest: no array per call)
+    this.wrappedRender = function (this: THREE.WebGLRenderer, scene: THREE.Object3D, camera: THREE.Camera) {
+      render.call(this, scene, camera);
       self.tick();
     } as Render;
-    this.wrappedCompile = function (this: THREE.WebGLRenderer, ...a: Parameters<Compile>) {
-      const out = compile.apply(this, a);
+    this.wrappedCompile = function (this: THREE.WebGLRenderer, scene: THREE.Object3D, camera: THREE.Camera, targetScene?: THREE.Scene | null) {
+      const out = compile.call(this, scene, camera, targetScene);
       self.tick();
       return out;
     } as Compile;
@@ -229,9 +285,24 @@ export class ProgramKeeper {
     const holder = new THREE.Material();
     holder.name = 'three-steady:program-keep';
     props.get(holder).programs = new Map([[p.cacheKey, p]]);
+    const h: Hold = { holder, idle: 0 };
+    // three counts a program's users in usedTimes (++ when a material takes it, -- when one lets go). Watching the
+    // count gives the exact moment the program went idle, also when a material took it and let go of it between two
+    // sweeps, which a look every sweepMs would miss (the program would look idle all along and be let go while in use).
+    let used = p.usedTimes;
+    Object.defineProperty(p, 'usedTimes', {
+      configurable: true,
+      enumerable: true,
+      get: () => used,
+      set: (v: number) => {
+        if (v > used) h.idle = 0;
+        else if (v === 1) h.idle = performance.now();
+        used = v;
+      },
+    });
     p.usedTimes++;
     holder.addEventListener('dispose', this.release as never);
-    this.holds.set(p, { holder, idle: 0 });
+    this.holds.set(p, h);
   }
 
   /** Runs after each draw and compile: holds new programs (cheap when there are none) and now and then lets idle ones go. */
@@ -242,14 +313,18 @@ export class ProgramKeeper {
     const n = list.length, tail = list[n - 1];
     if (list !== this.list || n !== this.n || tail !== this.tail) {
       const props = propsOf(this.renderer);
+      let from = 0;
       if (list !== this.list) {
         // First call, or a restored context: old holds point into a dead cache, so they are dropped, not disposed.
         const first = this.list === null;
         this.holds.clear();
         this.list = list;
         if (first) for (const p of list) this.hold(p, props);
+      } else if (n > this.n && this.n > 0 && list[this.n - 1] === this.tail) {
+        // only new programs at the end (three removes one by moving the last into its place, which moves the tail)
+        from = this.n;
       }
-      for (let i = 0; i < n; i++) {
+      for (let i = from; i < n; i++) {
         const p = list[i];
         if (!this.holds.has(p)) {
           this.hold(p, props);
@@ -266,7 +341,7 @@ export class ProgramKeeper {
   private sweep(now: number, all = false) {
     this.sweptAt = now;
     // kept ShaderMaterials past idleMs are disposed for real first, so their programs count as idle below
-    if (this.sources) trimShaderSources(now, all ? 0 : this.idleMs);
+    if (this.sources) trimShaderSources(now, all ? 0 : this.idleMs, all ? this.renderer : undefined);
     let idle: [Prog, Hold][] | null = null;
     for (const e of this.holds) {
       const h = e[1];
@@ -280,8 +355,10 @@ export class ProgramKeeper {
     let over = all ? idle.length : idle.length - this.maxIdle;
     if (over <= 0 && !idle.some((e) => now - e[1].idle >= this.idleMs)) return;
     idle.sort((a, b) => a[1].idle - b[1].idle);
+    // the rest waits for the next sweeps
+    let left = all ? Infinity : this.releasePerSweep;
     for (const [p, h] of idle) {
-      if (over <= 0 && now - h.idle < this.idleMs) break;
+      if (left-- <= 0 || (over <= 0 && now - h.idle < this.idleMs)) break;
       this.holds.delete(p);
       // → the renderer's handler → releaseProgram: usedTimes reaches 0, the program leaves the cache and is deleted
       h.holder.dispose();
@@ -313,10 +390,12 @@ export class ProgramKeeper {
     const r = this.renderer;
     if (r.render === this.wrappedRender) r.render = this.render!;
     if (r.compile === this.wrappedCompile) r.compile = this.compile!;
+    // usedTimes becomes a plain property again
+    for (const p of this.holds.keys()) Object.defineProperty(p, 'usedTimes', { value: p.usedTimes, writable: true, configurable: true, enumerable: true });
     // only holders of the current cache: older ones belong to a lost context
     if (this.list === programsOf(r)) for (const h of this.holds.values()) h.holder.dispose();
     this.holds.clear();
-    if (this.sources) releaseShaderSources();
+    if (this.sources) releaseShaderSources(r);
     this.sources = false;
   }
 }

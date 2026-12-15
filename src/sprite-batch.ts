@@ -13,6 +13,10 @@ import * as THREE from 'three';
  * opacity and visibility (`sprite.material.opacity` and `sprite.material.color` read and write the instance's own
  * values). Not supported: rotation, per-sprite textures beyond the batch's two, raycasting, and parenting (a batch
  * sprite's position is in the batch's space; keep the batch itself at the origin of its parent or move the batch).
+ *
+ * The batch copies its sprites into its buffers when `render()` updates the scene's world matrices, before three
+ * uploads buffers, so every frame draws the sprites where they are in that frame. Only the buffers whose values
+ * changed are uploaded again: still sprites cost no upload.
  */
 
 /** What code that drives a glow needs from it. A `THREE.Sprite` and a `BatchSprite` both fit. */
@@ -68,13 +72,25 @@ varying float vPic;
 #include <common>
 #include <fog_pars_fragment>
 void main() {
+  #ifdef STEADY_ONE_MAP
+  vec4 diffuseColor = vCol * texture2D(map0, vUv);
+  #else
   vec4 diffuseColor = vCol * mix(texture2D(map0, vUv), texture2D(map1, vUv), vPic);
+  #endif
   vec3 outgoingLight = diffuseColor.rgb;
   #include <opaque_fragment>
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
   #include <fog_fragment>
 }`;
+
+/** Writes `v` (as a 32-bit float) at `i`; 1 when that changed the value there. */
+function put(a: Float32Array, i: number, v: number): number {
+  const f = Math.fround(v);
+  if (a[i] === f) return 0;
+  a[i] = f;
+  return 1;
+}
 
 export interface SpriteBatchOptions {
   /** Most sprites the batch draws. Default 64. Sprites added past it are returned but not drawn. */
@@ -95,6 +111,13 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
   private scl: THREE.InstancedBufferAttribute;
   private misc: THREE.InstancedBufferAttribute;
   private col: THREE.InstancedBufferAttribute;
+  private readonly attrs: THREE.InstancedBufferAttribute[];
+  /** One update range per buffer, reused every frame. */
+  private readonly ranges: { start: number; count: number }[];
+  /** Sprites drawn at the last copy. */
+  private drawnN = 0;
+  /** Copied this render by updateMatrixWorld(); onBeforeRender then has nothing to do. */
+  private synced = false;
 
   /** `texture0` is used by sprites added with texture 0, `texture1` (default: `texture0`) by sprites added with texture 1. */
   constructor(texture0: THREE.Texture, texture1: THREE.Texture | null = null, options: SpriteBatchOptions = {}) {
@@ -120,6 +143,8 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
       blending: options.blending ?? THREE.AdditiveBlending,
       fog: true,
     });
+    // one texture: one texture read per pixel instead of two
+    if (!texture1 || texture1 === texture0) mat.defines = { STEADY_ONE_MAP: '' };
     // set after the merge, because UniformsUtils.merge clones textures
     mat.uniforms.map0.value = texture0;
     mat.uniforms.map1.value = texture1 ?? texture0;
@@ -129,10 +154,28 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
     this.scl = scl;
     this.misc = misc;
     this.col = col;
+    this.attrs = [pos, scl, misc, col];
+    this.ranges = this.attrs.map(() => ({ start: 0, count: 0 }));
     // the sprites can be anywhere: the quad's own bounds say nothing about them
     this.frustumCulled = false;
     this.renderOrder = options.renderOrder ?? 0;
-    this.onBeforeRender = () => this.sync();
+    // the late copy, for a scene whose world matrices are not updated by render() (matrixWorldAutoUpdate = false):
+    // there the sprites are a frame late
+    this.onBeforeRender = () => {
+      if (!this.synced) this.sync();
+      this.synced = false;
+    };
+  }
+
+  /**
+   * three calls this at the start of `render()`, before it uploads any buffer: the sprites are copied here so the
+   * frame draws them where they are now.
+   */
+  override updateMatrixWorld(force?: boolean): void {
+    super.updateMatrixWorld(force);
+    if (!this.visible) return;
+    this.sync();
+    this.synced = true;
   }
 
   /** A new sprite in this batch, 1 × 1 in size like a new `THREE.Sprite`. */
@@ -153,33 +196,36 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
     return this.list.length;
   }
 
-  /** Copies the sprites into the instance buffers: only those shown and not faded out, packed from the start. */
+  /**
+   * Copies the sprites into the instance buffers: only those shown and not faded out, packed from the start. A buffer
+   * is uploaded again only when one of its values changed, or when more sprites are shown than at the last upload.
+   */
   private sync() {
     const P = this.pos.array as Float32Array, S = this.scl.array as Float32Array, M = this.misc.array as Float32Array, C = this.col.array as Float32Array;
     let n = 0;
+    // bit per buffer: 1 position, 2 scale, 4 centre and texture, 8 colour and opacity
+    let dirty = 0;
     for (const s of this.list) {
       const m = s.material;
       if (!s.visible || m.opacity <= 0.002) continue;
       const i3 = n * 3, i2 = n * 2, i4 = n * 4;
-      P[i3] = s.position.x;
-      P[i3 + 1] = s.position.y;
-      P[i3 + 2] = s.position.z;
-      S[i2] = s.scale.x;
-      S[i2 + 1] = s.scale.y;
-      M[i3] = s.center.x;
-      M[i3 + 1] = s.center.y;
-      M[i3 + 2] = s.texture;
-      C[i4] = m.color.r;
-      C[i4 + 1] = m.color.g;
-      C[i4 + 2] = m.color.b;
-      C[i4 + 3] = m.opacity;
+      if (put(P, i3, s.position.x) | put(P, i3 + 1, s.position.y) | put(P, i3 + 2, s.position.z)) dirty |= 1;
+      if (put(S, i2, s.scale.x) | put(S, i2 + 1, s.scale.y)) dirty |= 2;
+      if (put(M, i3, s.center.x) | put(M, i3 + 1, s.center.y) | put(M, i3 + 2, s.texture)) dirty |= 4;
+      if (put(C, i4, m.color.r) | put(C, i4 + 1, m.color.g) | put(C, i4 + 2, m.color.b) | put(C, i4 + 3, m.opacity)) dirty |= 8;
       n++;
     }
+    // sprites past the last upload: their values may have been written then hidden again, so upload all buffers
+    if (n > this.drawnN) dirty = 15;
     this.geometry.instanceCount = n;
-    if (!n) return;
-    for (const a of [this.pos, this.scl, this.misc, this.col]) {
-      a.clearUpdateRanges();
-      a.addUpdateRange(0, n * a.itemSize);
+    this.drawnN = n;
+    if (!n || !dirty) return;
+    for (let i = 0; i < 4; i++) {
+      if (!(dirty & (1 << i))) continue;
+      const a = this.attrs[i], r = this.ranges[i];
+      r.count = n * a.itemSize;
+      a.updateRanges.length = 0;
+      a.updateRanges.push(r);
       a.needsUpdate = true;
     }
   }

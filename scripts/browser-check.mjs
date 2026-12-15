@@ -35,8 +35,9 @@ try {
   page.on('console', (m) => {
     if (m.type() === 'error') errors.push(m.text());
   });
-  await page.goto(url);
-  await page.waitForFunction(() => window.__steady?.done, null, { timeout: 60_000 });
+  // the self-tests run while the page loads: wait for their result, not for the load event
+  await page.goto(url, { waitUntil: 'commit', timeout: 120_000 });
+  await page.waitForFunction(() => window.__steady?.done, null, { timeout: 120_000 });
   const r = await page.evaluate(() => window.__steady);
   console.log(`${browser.version()} · three r${r.three}`);
   for (const t of r.results) console.log(`${t.ok ? 'PASS' : 'FAIL'}  ${t.name}\n      ${t.detail}`);

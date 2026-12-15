@@ -210,6 +210,99 @@ await test('ProgramKeeper: kept ShaderMaterial sources make room for new ones an
   return 'oldest kept text made room for the newest; both kept texts reused; all let go after idleMs';
 });
 
+await test('ProgramKeeper: each renderer keeps its own shader texts', () => {
+  const a = makeRenderer(), b = makeRenderer();
+  const cam = camera();
+  const ka = keepPrograms(a, { sweepMs: 0 }), kb = keepPrograms(b, { sweepMs: 0 });
+  const shader = () =>
+    new THREE.ShaderMaterial({ vertexShader: 'void main(){gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}', fragmentShader: 'void main(){gl_FragColor=vec4(0.25,0.5,0.75,1.0);}' });
+  const draw = (r: THREE.WebGLRenderer, m: THREE.Material) => {
+    const scene = new THREE.Scene();
+    scene.add(new THREE.Mesh(new THREE.PlaneGeometry(), m));
+    r.render(scene, cam);
+    return programOf(r, m);
+  };
+  // renderer A keeps the text first
+  const ma = shader();
+  draw(a, ma);
+  ma.dispose();
+  // renderer B draws and disposes its own material with the same text
+  const mb = shader();
+  const first = draw(b, mb);
+  mb.dispose();
+  // B's next material with that text finds B's program
+  const mb2 = shader();
+  const again = draw(b, mb2);
+  mb2.dispose();
+  ka.dispose();
+  kb.dispose();
+  a.forceContextLoss();
+  b.forceContextLoss();
+  assert(first && again === first, 'renderer B linked the shader again: only renderer A kept the text');
+  return 'renderer B reused its program while renderer A kept the same text';
+});
+
+await test('ProgramKeeper: a program used between two sweeps is not let go as if idle all along', async () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const keeper = keepPrograms(r, { idleMs: 500, sweepMs: 400 });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.AmbientLight(0xffffff, 1), new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial()));
+  // a short effect: drawn once, then disposed
+  const effect = () => {
+    const fx = new THREE.Mesh(new THREE.PlaneGeometry(), new THREE.MeshLambertMaterial({ color: 0xffaa00 }));
+    scene.add(fx);
+    r.render(scene, cam);
+    const p = programOf(r, fx.material);
+    scene.remove(fx);
+    fx.material.dispose();
+    fx.geometry.dispose();
+    return p;
+  };
+  const first = effect();
+  await sleep(420);
+  r.render(scene, cam); // a sweep: the effect's program is idle now
+  await sleep(150);
+  effect(); // used again, between two sweeps
+  await sleep(400);
+  r.render(scene, cam); // a sweep 550 ms after the first one, 400 ms after the last use
+  const again = effect();
+  keeper.dispose();
+  assert(first, 'no program');
+  assert(again === first, 'the program was let go 0.4 s after it was last used (idleMs is 0.5 s) and linked again');
+  return 'a program last used 0.4 s ago was kept (idleMs 0.5 s) and reused';
+});
+
+await test('ProgramKeeper: idle programs are let go a few per sweep, releaseIdle lets the rest go at once', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const keeper = keepPrograms(r, { maxIdle: 0, sweepMs: 0, releasePerSweep: 2 });
+  const scene = new THREE.Scene();
+  // seven effects with their own programs, drawn together, then all disposed: seven idle programs at once
+  const effects = Array.from({ length: 7 }, (_, i) => {
+    const m = new THREE.MeshBasicMaterial();
+    m.defines = { STEADY_FX: i };
+    return new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+  });
+  scene.add(...effects);
+  r.render(scene, cam);
+  scene.remove(...effects);
+  for (const e of effects) e.material.dispose();
+  const counts = [programCount(r)];
+  for (let i = 0; i < 2; i++) {
+    r.render(scene, cam);
+    counts.push(programCount(r));
+  }
+  const drops = counts.slice(1).map((c, i) => counts[i] - c);
+  keeper.releaseIdle();
+  const afterAll = programCount(r);
+  keeper.dispose();
+  assert(drops.every((d) => d <= 2), `a sweep let go of ${Math.max(...drops)} programs (releasePerSweep 2)`);
+  assert(drops.some((d) => d > 0), 'no sweep let go of anything');
+  assert(afterAll < counts[counts.length - 1], 'releaseIdle let nothing go');
+  return `programs per render: ${counts.join(' → ')} (at most 2 let go per sweep), releaseIdle → ${afterAll}`;
+});
+
 /* ---------- context guard ---------- */
 
 await test('guardContextLoss: no exception in the gap before webglcontextlost, onGone retries, restore works', async () => {
@@ -318,6 +411,80 @@ await test('CompileBudget: at most 2 new programs per frame, everything drawn in
   return `programs compiled per frame: ${perFrame.join(', ')}`;
 });
 
+await test('CompileBudget: materials behind the camera are still limited once the camera turns to them', async () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const mats: THREE.Material[] = [];
+  for (let i = 0; i < 8; i++) {
+    const m = new THREE.MeshBasicMaterial({ color: 0x88ff88 });
+    m.defines = { STEADY_BEHIND: i };
+    mats.push(m);
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.3, 0.3), m);
+    // behind the camera (it looks down -z from z = 4)
+    mesh.position.set((i - 3.5) * 0.6, 0, 10);
+    scene.add(mesh);
+  }
+  const budget = new CompileBudget({ perFrame: 2, slowFrameMs: 1e9 });
+  budget.start();
+  const step = () => {
+    const before = programCount(r);
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+    return programCount(r) - before;
+  };
+  for (let f = 0; f < 6; f++) {
+    step();
+    await frame();
+  }
+  cam.lookAt(0, 0, 10);
+  const perFrame: number[] = [];
+  for (let f = 0; f < 12 && !mats.every((m) => programOf(r, m)); f++) {
+    perFrame.push(step());
+    await frame();
+  }
+  budget.stop();
+  assert(mats.every((m) => programOf(r, m)), 'some material never got a program');
+  assert(Math.max(...perFrame) <= 2, `after the camera turned, a frame compiled ${Math.max(...perFrame)} programs`);
+  return `after the camera turned: ${perFrame.join(', ')} programs per frame`;
+});
+
+await test('CompileBudget: a material its mesh never draws does not hold the others up', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 1 });
+  const scene = new THREE.Scene();
+  // material 0 is in the array but no group draws it
+  const geo = new THREE.PlaneGeometry();
+  geo.clearGroups();
+  geo.addGroup(0, Infinity, 1);
+  const unused = new THREE.MeshBasicMaterial();
+  unused.defines = { STEADY_UNUSED: 1 };
+  const used = new THREE.MeshBasicMaterial({ color: 0xff0000 });
+  used.defines = { STEADY_USED: 1 };
+  scene.add(new THREE.Mesh(geo, [unused, used]));
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  budget.start();
+  let frames = 0;
+  while (frames < 5 && !programOf(r, used)) {
+    draw();
+    frames++;
+  }
+  budget.stop();
+  draw();
+  const stillOn = budget.active;
+  budget.stop();
+  r.forceContextLoss();
+  assert(programOf(r, used), `the drawn material got no program in ${frames} frames (perFrame 1)`);
+  assert(!stillOn, 'stop() did not finish');
+  return `drawn material compiled in frame ${frames}; stop() finished`;
+});
+
 await test('warmScene: compiles one program per frame, then the real draw compiles none', async () => {
   const r = makeRenderer();
   const cam = camera();
@@ -364,6 +531,29 @@ await test('SpriteBatch: 100 sprites in 1 draw call (100 THREE.Sprite take 100)'
   const batchCalls = r.info.render.calls;
   assert(batchCalls === 1, `batch took ${batchCalls} draw calls`);
   return `THREE.Sprite: ${plainCalls} calls, SpriteBatch: ${batchCalls} call`;
+});
+
+await test('SpriteBatch: each frame draws the sprites where they are in that frame', () => {
+  const r = makeRenderer(64);
+  const cam = camera();
+  const tex = new THREE.DataTexture(new Uint8Array(16 * 4).fill(255), 4, 4);
+  tex.needsUpdate = true;
+  const scene = new THREE.Scene();
+  const batch = new SpriteBatch(tex, null, { blending: THREE.NormalBlending });
+  scene.add(batch);
+  const s = batch.addSprite(0xffffff, 1);
+  // red channel at row y, column x (x = 0 is the left edge, y = 0 the bottom)
+  const red = (x: number) => pixels(r)[(32 * 64 + x) * 4];
+  s.position.set(-1.2, 0, 0);
+  r.render(scene, cam);
+  const firstLeft = red(11);
+  s.position.set(1.2, 0, 0);
+  r.render(scene, cam);
+  const left = red(11), right = red(53);
+  batch.dispose();
+  assert(firstLeft > 128, `the first frame did not show the sprite (red ${firstLeft} where it should be)`);
+  assert(right > 128 && left < 64, `after a move the sprite was drawn where it was a frame earlier (left ${left}, right ${right})`);
+  return `first frame shows the sprite; after a move it is drawn at its new place (left ${left}, right ${right})`;
 });
 
 await test('singlePassGlows: a double-sided additive glow is 1 draw, glass stays 2', () => {
@@ -441,6 +631,39 @@ await test('GpuSweeper: scene.background and scene.environment are in use, not s
   sweeper.dispose();
   assert(freed.background === 0 && freed.environment === 0, `swept while in use: background ${freed.background}×, environment ${freed.environment}×`);
   return 'after 6 s with idleSeconds 2, background and environment were never disposed';
+});
+
+await test('GpuSweeper.watch: three’s own background mesh keeps its geometry', async () => {
+  const r = makeRenderer(64);
+  const cam = camera();
+  const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 2 }).watch(r);
+  const white = new THREE.DataTexture(new Uint8Array(64 * 64 * 4).fill(255), 64, 64);
+  white.needsUpdate = true;
+  const scene = new THREE.Scene();
+  scene.background = white;
+  r.setClearColor(0x000000, 1);
+  r.render(scene, cam);
+  const center = () => pixels(r)[(32 * 64 + 32) * 4];
+  const before = center();
+  for (let i = 0; i < 6; i++) {
+    sweeper.update(scene, 1);
+    r.render(scene, cam);
+  }
+  const after = center();
+  // a plain colour for 4 s (three does not draw its plane then), and the texture again
+  scene.background = new THREE.Color(0x000000);
+  for (let i = 0; i < 4; i++) {
+    sweeper.update(scene, 1);
+    r.render(scene, cam);
+  }
+  scene.background = white;
+  r.render(scene, cam);
+  const back = center();
+  sweeper.dispose();
+  assert(before > 200, `the background was not drawn at first (red ${before})`);
+  assert(after > 200, `after 6 s the background is gone (red ${before} → ${after})`);
+  assert(back > 200, `after 4 s of a plain colour the texture background is gone for good (red ${back})`);
+  return `background drawn before and after 6 s with idleSeconds 2, and again after 4 s of a plain colour (red ${before} → ${after} → ${back})`;
 });
 
 const done = { done: true, passed: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, results, three: THREE.REVISION, userAgent: navigator.userAgent };

@@ -46,6 +46,44 @@ describe('SpriteBatch', () => {
     expect(batch.geometry.instanceCount).toBe(1);
   });
 
+  it('copies its sprites when the world matrices are updated, and uploads only what changed', () => {
+    const batch = new SpriteBatch(tex(), null, { capacity: 8 });
+    const s = batch.addSprite(0xff0000, 1);
+    s.position.set(1.25, 2, 3);
+    const scene = new THREE.Scene();
+    scene.add(batch);
+    // render() does this before it uploads any buffer
+    scene.updateMatrixWorld();
+    expect(batch.geometry.instanceCount).toBe(1);
+    expect(Array.from(batch.geometry.getAttribute('iPos').array.slice(0, 3))).toEqual([1.25, 2, 3]);
+    const versions = () => ['iPos', 'iScale', 'iMisc', 'iCol'].map((n) => (batch.geometry.getAttribute(n) as THREE.BufferAttribute).version);
+    const v0 = versions();
+    // the draw right after: already copied
+    sync(batch);
+    expect(versions()).toEqual(v0);
+    // nothing moved: nothing to upload
+    scene.updateMatrixWorld();
+    expect(versions()).toEqual(v0);
+    // a move uploads positions only, a fade colours only
+    s.position.x = 1.5;
+    scene.updateMatrixWorld();
+    const v1 = versions();
+    expect(v1).toEqual([v0[0] + 1, v0[1], v0[2], v0[3]]);
+    s.material.opacity = 0.5;
+    scene.updateMatrixWorld();
+    expect(versions()).toEqual([v1[0], v1[1], v1[2], v1[3] + 1]);
+  });
+
+  it('reads one texture per pixel when it has one texture', () => {
+    const one = new SpriteBatch(tex());
+    const t = tex();
+    const same = new SpriteBatch(t, t);
+    const two = new SpriteBatch(tex(), tex());
+    expect(one.material.defines.STEADY_ONE_MAP).toBe('');
+    expect(same.material.defines.STEADY_ONE_MAP).toBe('');
+    expect(two.material.defines?.STEADY_ONE_MAP).toBeUndefined();
+  });
+
   it('is one additive, depth-free draw that ignores frustum culling', () => {
     const t = tex();
     const batch = new SpriteBatch(t);

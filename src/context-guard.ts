@@ -55,6 +55,8 @@ export function guardContextLoss(renderer: WebGLRenderer, options: ContextGuardO
   const canvas = renderer.domElement;
   const hasDocument = typeof document !== 'undefined';
   let lost = false;
+  /** False after dispose(): wrappers that something else wrapped since stay in the chain, doing nothing. */
+  let live = true;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const stopTimer = () => {
@@ -71,6 +73,7 @@ export function guardContextLoss(renderer: WebGLRenderer, options: ContextGuardO
     }, waitMs);
   };
   const isLost = (): boolean => {
+    if (!live) return false;
     if (!gl.isContextLost()) {
       lost = false;
       return false;
@@ -93,18 +96,19 @@ export function guardContextLoss(renderer: WebGLRenderer, options: ContextGuardO
   if (hasDocument) document.addEventListener('visibilitychange', arm);
 
   const render = renderer.render, compile = renderer.compile, compileAsync = renderer.compileAsync;
-  const guardedRender = function (this: WebGLRenderer, ...a: Parameters<Render>) {
+  // fixed parameters rather than ...rest: no array per call
+  const guardedRender = function (this: WebGLRenderer, scene: Parameters<Render>[0], camera: Parameters<Render>[1]) {
     if (isLost()) return;
     try {
-      render.apply(this, a);
+      render.call(this, scene, camera);
     } catch (e) {
       if (!isLost()) throw e;
     }
   } as Render;
-  const guardedCompile = function (this: WebGLRenderer, ...a: Parameters<Compile>) {
+  const guardedCompile = function (this: WebGLRenderer, scene: Parameters<Compile>[0], camera: Parameters<Compile>[1], target?: Parameters<Compile>[2]) {
     if (isLost()) return new Set<Material>();
     try {
-      return compile.apply(this, a);
+      return compile.call(this, scene, camera, target);
     } catch (e) {
       if (!isLost()) throw e;
       return new Set<Material>();
@@ -123,6 +127,8 @@ export function guardContextLoss(renderer: WebGLRenderer, options: ContextGuardO
       return isLost();
     },
     dispose() {
+      live = false;
+      lost = false;
       stopTimer();
       canvas.removeEventListener('webglcontextlost', onLost);
       canvas.removeEventListener('webglcontextrestored', onBack);

@@ -75,13 +75,13 @@ When the system takes the GPU away, `gl.isContextLost()` turns true at once, but
 ### keepPrograms
 
 ```ts
-const keeper = keepPrograms(renderer, { maxIdle = 96, idleMs = 600_000, sweepMs = 2000, keepShaderSources = true, maxShaderSources = 64 });
+const keeper = keepPrograms(renderer, { maxIdle = 96, idleMs = 600_000, sweepMs = 2000, releasePerSweep = 8, keepShaderSources = true, maxShaderSources = 64 });
 keeper.stats();       // { on, held, idle, made, freed }
-keeper.releaseIdle(); // let unused programs go now, e.g. when leaving a level for good
+keeper.releaseIdle(); // let all unused programs go now, e.g. when leaving a level for good, behind a loading cover
 keeper.dispose();
 ```
 
-Every program gets one extra holder: a bare material that three.js's own bookkeeping lists as using it. A program therefore outlives the materials that used it, and the next material with the same shader picks it up instead of linking it again. Idle programs are released through three.js's normal path: the oldest first past `maxIdle`, or after `idleMs`. For `ShaderMaterial`, one drawn material of each shader text is kept alive when disposed, because three.js finds those programs by ids of the shader text. At most `maxShaderSources` texts are kept: a new one makes room by letting go of the text disposed longest ago. A text no material has been disposed with for `idleMs` is let go too, since a kept material still holds its uniforms, textures included. `releaseIdle()` lets all of them go.
+Every program gets one extra holder: a bare material that three.js's own bookkeeping lists as using it. A program therefore outlives the materials that used it, and the next material with the same shader picks it up instead of linking it again. Idle programs are released through three.js's normal path: the oldest first past `maxIdle`, or after `idleMs`. A program is idle from the moment its last material lets go of it, even between two sweeps. Deleting a program makes three.js walk its whole vertex-array table, so a sweep lets go of `releasePerSweep` programs at most; the rest wait for the next sweeps. For `ShaderMaterial`, one drawn material of each shader text is kept alive when disposed, per renderer, because three.js finds those programs by ids of the shader text. At most `maxShaderSources` texts are kept: a new one makes room by letting go of the text disposed longest ago. A text no material has been disposed with for `idleMs` is let go too, since a kept material still holds its uniforms, textures included. `releaseIdle()` lets all of them go.
 
 The keeper uses three.js internals (`renderer.info.programs`, `renderer.properties`). If they are missing it turns itself off (`stats().on === false`).
 
@@ -94,23 +94,23 @@ budget.start();                       // a level starts loading
 budget.before(renderer, scene, camera);
 renderer.render(scene, camera);
 budget.after();
-budget.stop();                        // ends once every waiting material has had its turn
+budget.stop();                        // ends once every waiting material in view has had its turn
 
 await warmScene(portraitRenderer, portraitScene, portraitCamera); // resolves with the programs compiled
 ```
 
-While the budget runs, a frame may draw only `perFrame` materials that have no program yet. The others are hidden for that frame with `material.visible = false`, which changes no program, and get their turn in the next frames. Use it around moments that bring many new materials at once, typically behind a loading cover. `warmScene` compiles a scene one program per frame by drawing it into its renderer's canvas.
+While the budget runs, a frame may draw only `perFrame` materials that have no program yet, chosen among those on objects in the camera's view. The others are hidden for that frame with `material.visible = false`, which changes no program, and get their turn in the next frames, including those out of view: when the camera turns to them, they still come in `perFrame` at a time (until then such an object casts no shadow either). Use it around moments that bring many new materials at once, typically behind a loading cover. It looks at objects as three.js is about to draw them (world matrices of this frame, LOD levels, array materials through their groups); a material that had its turn but was not drawn waits behind the others. With an `ArrayCamera` or in WebXR every material counts as in view. It does not spread the scene's `overrideMaterial`, a new program for a material that already has one (the same material on a skinned or instanced mesh for the first time, or every lit material when the number of lights changes), nor geometry uploads. `warmScene` compiles a scene one program per frame by drawing it into its renderer's canvas, with only the material being compiled shown.
 
 ### GpuSweeper
 
 ```ts
-const sweeper = new GpuSweeper({ everySeconds = 6, idleSeconds = 75, images = false, sweepable? });
-sweeper.watch(renderer);                      // also catch what is uploaded and dropped between two looks
+const sweeper = new GpuSweeper({ everySeconds = 6, idleSeconds = 75, images = false, sweepable?, disposePerUpdate = 24 });
+sweeper.watch(renderer);                      // also catch what is uploaded and dropped between two looks, and count every drawn geometry as in use
 sweeper.update(scene, deltaSeconds, extra?);  // every frame; extra = objects alive but out of the scene for now
-sweeper.stats();                              // { tracked, disposed }
+sweeper.stats();                              // { tracked, disposed, pending }
 ```
 
-Every few seconds the sweeper notes the geometries and textures the scene uses, including `scene.background` and `scene.environment`. One that has not been seen for `idleSeconds` is disposed. This is safe even if it comes back: three.js uploads it again on its next draw, so the worst case is one upload.
+Every few seconds the sweeper notes the geometries and textures the scene uses: those of meshes and materials (shader uniforms too, also arrays and structs of them), `scene.background`, `scene.environment` and `scene.overrideMaterial`, and the textures three.js keeps on objects (bone, instancing-morph and batching textures, a spot light's `map`). One that has not been seen for `idleSeconds` is disposed. This is safe even if it comes back: three.js uploads it again on its next draw, so the worst case is one upload. A large batch (a whole level left behind) is disposed `disposePerUpdate` at a time, not in one frame. With `watch`, every geometry the renderer draws counts as in use, and meshes three.js draws outside the scene graph (the background's plane or box) are never swept.
 
 It sweeps geometries, canvas textures and large data textures, plus image textures if `images: true` (a good choice on phones) and any texture marked `userData.sweep = true`. It never sweeps render targets or cube textures, nor anything marked `userData.keep = true`.
 
@@ -120,7 +120,7 @@ It sweeps geometries, canvas textures and large data textures, plus image textur
 touchRecent(map, key, capacity, isDone?, onDrop?): number
 ```
 
-Turns any `Map` into a most-recently-used cache without changing its type. Call it when you use an entry: the entry moves to the end, and the oldest entries past `capacity` are dropped. `isDone` can protect entries that are still loading.
+Turns any `Map` into a most-recently-used cache without changing its type. Call it when you use an entry: the entry moves to the end, and the oldest entries past `capacity` are dropped. `isDone` can protect entries that are still loading. Loop over a copy of the keys if you touch entries while looping over the map.
 
 ### SpriteBatch
 
@@ -132,7 +132,7 @@ s.position.set(x, y, z); s.scale.set(w, h, 1); s.center.set(0.5, 0); s.material.
 s.removeFromParent();
 ```
 
-All of a batch's sprites are drawn as one instanced quad, so the whole batch is one draw call. They look the way three.js draws a `Sprite`: the same billboarding, size, centre, colour, opacity, blending and fog. `BatchSprite` can stand in for `Sprite` in code that only moves and fades it. It does not support rotation, raycasting or parenting, and each batch can use at most two textures.
+All of a batch's sprites are drawn as one instanced quad, so the whole batch is one draw call. They look the way three.js draws a `Sprite`: the same billboarding, size, centre, colour, opacity, blending and fog. `BatchSprite` can stand in for `Sprite` in code that only moves and fades it. It does not support rotation, raycasting or parenting, and each batch can use at most two textures. The sprites are copied into the batch when `render()` updates the world matrices, before three.js uploads buffers, so each frame draws them where they are in that frame. Only buffers whose values changed are uploaded again, and a batch with one texture reads one texture per pixel.
 
 ### singlePassGlows
 

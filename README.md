@@ -81,7 +81,7 @@ keeper.releaseIdle(); // let unused programs go now, e.g. when leaving a level f
 keeper.dispose();
 ```
 
-Every program gets one extra holder: a bare material that three.js's own bookkeeping lists as using it. A program therefore outlives the materials that used it, and the next material with the same shader picks it up instead of linking it again. Idle programs are released through three.js's normal path: the oldest first past `maxIdle`, or after `idleMs`. For `ShaderMaterial`, the first drawn material of each shader text is kept alive when disposed, because three.js finds those programs by ids of the shader text.
+Every program gets one extra holder: a bare material that three.js's own bookkeeping lists as using it. A program therefore outlives the materials that used it, and the next material with the same shader picks it up instead of linking it again. Idle programs are released through three.js's normal path: the oldest first past `maxIdle`, or after `idleMs`. For `ShaderMaterial`, one drawn material of each shader text is kept alive when disposed, because three.js finds those programs by ids of the shader text. At most `maxShaderSources` texts are kept: a new one makes room by letting go of the text disposed longest ago. A text no material has been disposed with for `idleMs` is let go too, since a kept material still holds its uniforms, textures included. `releaseIdle()` lets all of them go.
 
 The keeper uses three.js internals (`renderer.info.programs`, `renderer.properties`). If they are missing it turns itself off (`stats().on === false`).
 
@@ -110,7 +110,7 @@ sweeper.update(scene, deltaSeconds, extra?);  // every frame; extra = objects al
 sweeper.stats();                              // { tracked, disposed }
 ```
 
-Every few seconds the sweeper notes the geometries and textures the scene uses. One that has not been seen for `idleSeconds` is disposed. This is safe even if it comes back: three.js uploads it again on its next draw, so the worst case is one upload.
+Every few seconds the sweeper notes the geometries and textures the scene uses, including `scene.background` and `scene.environment`. One that has not been seen for `idleSeconds` is disposed. This is safe even if it comes back: three.js uploads it again on its next draw, so the worst case is one upload.
 
 It sweeps geometries, canvas textures and large data textures, plus image textures if `images: true` (a good choice on phones) and any texture marked `userData.sweep = true`. It never sweeps render targets or cube textures, nor anything marked `userData.keep = true`.
 
@@ -141,7 +141,7 @@ singlePassGlows(): boolean        // once, before creating materials
 isOrderIndependent(material): boolean
 ```
 
-three.js draws a transparent `DoubleSide` material twice: back faces, then front faces. When the material is additive and writes no depth, the two passes give exactly the pixels of one, because addition does not depend on order. With this patch, `forceSinglePass` defaults to true for exactly those materials. Every other material keeps three's two passes, and setting `forceSinglePass = true` yourself still works.
+three.js draws a transparent `DoubleSide` material twice: back faces, then front faces. When the material is additive and writes no depth, the two passes give exactly the pixels of one, because addition does not depend on order. With this patch, `forceSinglePass` defaults to true for exactly those materials. Every other material keeps three's two passes, and setting `forceSinglePass = true` yourself still works, whatever the blending becomes later. `clone()`, `copy()` and `toJSON()` carry only the value you set, so a copy follows the rule by its own blending.
 
 ### rollPointLights
 
@@ -171,7 +171,7 @@ The guard holds back (`preventDefault`) any drag that nothing under the finger c
 
 ## Things to know
 
-- Some functions patch three.js prototypes (`singlePassGlows`, `fastBoneTransform`, `keepPrograms` with `keepShaderSources`) or wrap renderer methods (`guardContextLoss`, `keepPrograms`, `GpuSweeper.watch`). Each checks what it patches and does nothing if three.js differs from what it expects. Each can be undone, except the global patches, which are meant to be installed once at start-up.
+- Some functions patch three.js prototypes (`singlePassGlows`, which also wraps `Material.copy` and `toJSON`, `fastBoneTransform`, `keepPrograms` with `keepShaderSources`) or wrap renderer methods (`guardContextLoss`, `keepPrograms`, `GpuSweeper.watch`). Each checks what it patches and does nothing if three.js differs from what it expects. Each can be undone, except the global patches, which are meant to be installed once at start-up.
 - `keepPrograms`, `CompileBudget` and `GpuSweeper` read three.js internals that have been stable for many releases. Run the self-tests (below) after a three.js upgrade.
 - WebGPU (`WebGPURenderer`) is not covered. Everything here targets `WebGLRenderer`.
 

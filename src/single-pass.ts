@@ -34,17 +34,33 @@ export function singlePassGlows(): boolean {
   if (installed) return true;
   const P = THREE.Material.prototype as unknown as Record<string, unknown>;
   if (Object.getOwnPropertyDescriptor(P, 'forceSinglePass')) return false;
-  // three's constructor and copy() assign forceSinglePass; with an accessor on the prototype those assignments go
-  // through the setter, which keeps only an explicit `true` that the rule would not give anyway.
+  // three's constructor assigns forceSinglePass; with an accessor on the prototype that goes through the setter. The
+  // setter keeps what was set (an explicit `true` stays true whatever the blending becomes later); the getter adds the rule.
   Object.defineProperty(P, 'forceSinglePass', {
     configurable: true,
-    get(this: THREE.Material & { _threeSteadySinglePass?: boolean }) {
+    get(this: Flagged) {
       return this._threeSteadySinglePass === true || isOrderIndependent(this);
     },
-    set(this: THREE.Material & { _threeSteadySinglePass?: boolean }, v: boolean) {
-      this._threeSteadySinglePass = v === true && !isOrderIndependent(this);
+    set(this: Flagged, v: boolean) {
+      this._threeSteadySinglePass = v === true;
     },
   });
+  // copy() and toJSON() read forceSinglePass through the getter, which would turn the rule into an explicit `true`:
+  // they carry the explicit value instead, and the rule applies again to the copy by its own blending.
+  const M = THREE.Material.prototype as unknown as { copy(this: Flagged, s: Flagged): Flagged; toJSON(this: Flagged, meta?: unknown): Record<string, unknown> };
+  const copy = M.copy, toJSON = M.toJSON;
+  M.copy = function (this: Flagged, source: Flagged) {
+    const out = copy.call(this, source);
+    this._threeSteadySinglePass = source._threeSteadySinglePass === true;
+    return out;
+  };
+  M.toJSON = function (this: Flagged, meta?: unknown) {
+    const data = toJSON.call(this, meta);
+    if (data && 'forceSinglePass' in data) data.forceSinglePass = this._threeSteadySinglePass === true;
+    return data;
+  };
   installed = true;
   return true;
 }
+
+type Flagged = THREE.Material & { _threeSteadySinglePass?: boolean };

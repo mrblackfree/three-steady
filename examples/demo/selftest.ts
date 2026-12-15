@@ -168,6 +168,48 @@ await test('ProgramKeeper: a disposed material’s program is reused, not linked
   return `without keeper both programs were linked again; with keeper both were reused (programs alive while unused: ${on.between} vs ${off.between}; releaseIdle ${on.idleBefore} → ${on.idleAfter})`;
 });
 
+await test('ProgramKeeper: kept ShaderMaterial sources make room for new ones and expire after idleMs', async () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const keeper = keepPrograms(r, { maxShaderSources: 2, idleMs: 300, sweepMs: 0 });
+  const scene = new THREE.Scene();
+  const shader = (rgb: string) =>
+    new THREE.ShaderMaterial({ vertexShader: 'void main(){gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}', fragmentShader: `void main(){gl_FragColor=vec4(${rgb},1.0);}` });
+  const mesh = new THREE.Mesh<THREE.BufferGeometry, THREE.Material>(new THREE.PlaneGeometry(), new THREE.MeshBasicMaterial());
+  scene.add(mesh);
+  const texts = ['1.0,0.0,0.0', '0.0,1.0,0.0', '0.0,0.0,1.0'];
+  const first: object[] = [];
+  // a kept material is not really disposed, so its 'dispose' event has not fired
+  const freed = [0, 0, 0];
+  texts.forEach((rgb, i) => {
+    const m = shader(rgb);
+    m.addEventListener('dispose', () => freed[i]++);
+    mesh.material = m;
+    r.render(scene, cam);
+    first.push(programOf(r, m)!);
+    m.dispose();
+  });
+  const afterThree = [...freed];
+  // the two used last are still findable: drawing them again links nothing
+  const again = [1, 2].map((i) => {
+    const m = shader(texts[i]);
+    mesh.material = m;
+    r.render(scene, cam);
+    const same = programOf(r, m) === first[i];
+    m.dispose();
+    return same;
+  });
+  mesh.material = new THREE.MeshBasicMaterial();
+  await sleep(400);
+  r.render(scene, cam);
+  const afterIdle = [...freed];
+  keeper.dispose();
+  assert(afterThree.join() === '1,0,0', `after three texts with room for two, freed ${afterThree} (expected 1,0,0: the oldest makes room)`);
+  assert(again.every(Boolean), `the two kept texts were linked again (${again})`);
+  assert(afterIdle.join() === '1,1,1', `after idleMs, freed ${afterIdle} (expected 1,1,1)`);
+  return 'oldest kept text made room for the newest; both kept texts reused; all let go after idleMs';
+});
+
 /* ---------- context guard ---------- */
 
 await test('guardContextLoss: no exception in the gap before webglcontextlost, onGone retries, restore works', async () => {
@@ -370,6 +412,35 @@ await test('GpuSweeper.watch: a mesh drawn and removed between two looks is stil
   assert(off.g2 === off.g1, 'control: the geometry was freed without watch (test is not meaningful)');
   assert(on.g2 === on.g0, `with watch, GPU geometries ${on.g2} (expected ${on.g0})`);
   return `GPU geometries after 6 s: without watch ${off.g2} (leaked), with watch ${on.g2} (freed)`;
+});
+
+await test('GpuSweeper: scene.background and scene.environment are in use, not swept', async () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 2 }).watch(r);
+  const pic = () => {
+    // 64 × 64: a data texture that size is swept by default (an HDR map is a data texture)
+    const t = new THREE.DataTexture(new Uint8Array(64 * 64 * 4).fill(200), 64, 64);
+    t.needsUpdate = true;
+    return t;
+  };
+  const scene = new THREE.Scene();
+  const background = pic(), environment = pic();
+  environment.mapping = THREE.EquirectangularReflectionMapping;
+  scene.background = background;
+  scene.environment = environment;
+  scene.add(new THREE.Mesh(new THREE.SphereGeometry(1, 16, 8), new THREE.MeshStandardMaterial()));
+  const freed = { background: 0, environment: 0 };
+  background.addEventListener('dispose', () => freed.background++);
+  environment.addEventListener('dispose', () => freed.environment++);
+  r.render(scene, cam);
+  for (let i = 0; i < 6; i++) {
+    sweeper.update(scene, 1);
+    r.render(scene, cam);
+  }
+  sweeper.dispose();
+  assert(freed.background === 0 && freed.environment === 0, `swept while in use: background ${freed.background}×, environment ${freed.environment}×`);
+  return 'after 6 s with idleSeconds 2, background and environment were never disposed';
 });
 
 const done = { done: true, passed: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, results, three: THREE.REVISION, userAgent: navigator.userAgent };

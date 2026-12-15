@@ -11,7 +11,8 @@ import * as THREE from 'three';
  *
  * What the sweeper does
  * ---------------------
- * Every few seconds it notes the geometries and textures that the scene (and any extra roots you pass) still uses.
+ * Every few seconds it notes the geometries and textures that the scene (and any extra roots you pass) still uses,
+ * including the scene's `background` and `environment`.
  * One that has not been seen for `idleSeconds` is disposed. That is safe even if the object comes back later: three
  * uploads it again on its next draw (the arrays and images stay in memory), so the worst case is one upload, as when
  * it was first drawn.
@@ -162,6 +163,12 @@ export class GpuSweeper {
     // a material shared by many meshes is looked through once
     const mats = new Set<THREE.Material>();
     const see = (o: THREE.Object3D) => {
+      // a scene's background and environment are drawn without a mesh in the graph (the environment through a
+      // PMREM map that three makes again whenever its source is disposed)
+      const sc = o as THREE.Scene;
+      if (sc.isScene) {
+        for (const t of [sc.background, sc.environment] as unknown[]) if (t && (t as THREE.Texture).isTexture && this.owns(t as THREE.Texture)) this.mark(t as THREE.Texture);
+      }
       const g = (o as THREE.Mesh).geometry as THREE.BufferGeometry | undefined;
       if (g?.isBufferGeometry) this.mark(g);
       const mat = (o as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;

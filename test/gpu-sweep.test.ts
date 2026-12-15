@@ -66,6 +66,24 @@ describe('GpuSweeper', () => {
     expect(sweeper.stats().tracked).toBe(2);
   });
 
+  it('counts the scene background and environment as in use', () => {
+    const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 2 });
+    const scene = new THREE.Scene();
+    const background = bigData(), environment = bigData();
+    scene.background = background;
+    scene.environment = environment;
+    const b = disposals(background), e = disposals(environment);
+    for (let i = 0; i < 6; i++) sweeper.update(scene, 1);
+    expect(sweeper.stats().tracked).toBe(2);
+    expect(b.n + e.n).toBe(0);
+    // a colour background is no texture; the old ones are out of the scene now
+    scene.background = new THREE.Color(0x102030);
+    scene.environment = null;
+    for (let i = 0; i < 4; i++) sweeper.update(scene, 1);
+    expect(b.n).toBe(1);
+    expect(e.n).toBe(1);
+  });
+
   it('looks in ShaderMaterial uniforms', () => {
     const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 2 });
     const scene = new THREE.Scene();

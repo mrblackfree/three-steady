@@ -20,8 +20,11 @@ import * as THREE from 'three';
  *
  * `ShaderMaterial` needs one more step: three.js finds its program by ids of the shader *text*, and forgets a text's
  * id when the last material with that text is disposed. The next material then gets a new id, a new cache key and a
- * new program. With `keepShaderSources`, the first drawn material of each shader text is kept alive when disposed
- * (its `dispose()` is skipped), so the ids, and therefore the programs, stay findable.
+ * new program. With `keepShaderSources`, a drawn material of each shader text is kept alive when disposed (its
+ * `dispose()` is skipped), so the ids, and therefore the programs, stay findable. At most `maxShaderSources` texts are
+ * kept: a new one makes room by disposing the text disposed longest ago. A text no material has been disposed with for
+ * `idleMs` is disposed for real too (a kept material still holds its uniforms, textures included), and its program then
+ * becomes an ordinary idle program.
  *
  * This relies on three.js internals (`renderer.info.programs`, `renderer.properties`, program `usedTimes`). They have
  * been stable for many releases; if they are missing the keeper turns itself off (`stats().on === false`).
@@ -30,13 +33,13 @@ import * as THREE from 'three';
 export interface ProgramKeepOptions {
   /** Idle programs (used by no material) kept at most. Default 96. */
   maxIdle?: number;
-  /** An idle program unused this long is let go, in ms. Default 10 minutes. */
+  /** An idle program unused this long is let go, in ms; so is a kept ShaderMaterial (see `keepShaderSources`). Default 10 minutes. */
   idleMs?: number;
   /** How often idle programs are looked at, in ms. Default 2000. */
   sweepMs?: number;
   /** Keep `ShaderMaterial` shader ids alive across dispose (see the notes above). Default true. */
   keepShaderSources?: boolean;
-  /** Shader texts kept at most by `keepShaderSources`. Default 64. */
+  /** Shader texts kept at most by `keepShaderSources`; past it, the text disposed longest ago is let go. Default 64. */
   maxShaderSources?: number;
 }
 
@@ -73,14 +76,31 @@ const programsOf = (r: THREE.WebGLRenderer) => (r.info as unknown as { programs:
 
 /* ---- ShaderMaterial source ids (shared by every keeper, installed once) ---- */
 
+interface Kept {
+  material: THREE.ShaderMaterial;
+  /** performance.now() when a material with this shader text was last disposed. */
+  at: number;
+}
 interface SourceKeep {
   props: Props;
   max: number;
-  kept: Map<string, THREE.ShaderMaterial>;
+  /** One material per shader text, the text disposed longest ago first. */
+  kept: Map<string, Kept>;
   dispose: THREE.ShaderMaterial['dispose'];
   users: number;
 }
 let sourceKeep: SourceKeep | null = null;
+
+const sourceKey = (m: THREE.ShaderMaterial) => m.vertexShader + '\n/*three-steady*/\n' + m.fragmentShader;
+
+/** Really disposes the material kept for `key`; its program is then an ordinary idle program. */
+function letGo(s: SourceKeep, key: string) {
+  const k = s.kept.get(key);
+  if (!k) return;
+  s.kept.delete(key);
+  delete k.material.userData.threeSteadyKept;
+  s.dispose.call(k.material);
+}
 
 function keepShaderSources(r: THREE.WebGLRenderer, max: number) {
   if (sourceKeep) {
@@ -93,26 +113,41 @@ function keepShaderSources(r: THREE.WebGLRenderer, max: number) {
   const s: SourceKeep = { props, max, kept: new Map(), dispose: P.dispose, users: 1 };
   sourceKeep = s;
   P.dispose = function (this: THREE.ShaderMaterial) {
-    if (s.kept.size < s.max && s.props.has!(this) && s.props.get(this).currentProgram) {
-      const key = this.vertexShader + '\n/*three-steady*/\n' + this.fragmentShader;
-      if (!s.kept.has(key)) {
-        s.kept.set(key, this);
-        this.userData.threeSteadyKept = true;
-        return;
-      }
+    const key = sourceKey(this);
+    const k = s.kept.get(key);
+    if (k) {
+      // the text is in use again: it moves to the back of the line
+      s.kept.delete(key);
+      k.at = performance.now();
+      s.kept.set(key, k);
+      // the kept material itself, drawn again and disposed again, stays kept
+      if (k.material === this) return;
+    } else if (s.max > 0 && s.props.has!(this) && s.props.get(this).currentProgram) {
+      // room for it: the text disposed longest ago goes
+      while (s.kept.size >= s.max) letGo(s, s.kept.keys().next().value!);
+      s.kept.set(key, { material: this, at: performance.now() });
+      this.userData.threeSteadyKept = true;
+      return;
     }
     s.dispose.call(this);
   };
+}
+
+/** Lets go of the kept materials whose shader text no material has been disposed with for `idleMs`. */
+function trimShaderSources(now: number, idleMs: number) {
+  const s = sourceKeep;
+  if (!s) return;
+  for (const [key, k] of s.kept) {
+    if (now - k.at < idleMs) break;
+    letGo(s, key);
+  }
 }
 
 function releaseShaderSources() {
   const s = sourceKeep;
   if (!s || --s.users > 0) return;
   THREE.ShaderMaterial.prototype.dispose = s.dispose;
-  for (const m of s.kept.values()) {
-    delete m.userData.threeSteadyKept;
-    s.dispose.call(m);
-  }
+  for (const key of [...s.kept.keys()]) letGo(s, key);
   sourceKeep = null;
 }
 
@@ -230,6 +265,8 @@ export class ProgramKeeper {
 
   private sweep(now: number, all = false) {
     this.sweptAt = now;
+    // kept ShaderMaterials past idleMs are disposed for real first, so their programs count as idle below
+    if (this.sources) trimShaderSources(now, all ? 0 : this.idleMs);
     let idle: [Prog, Hold][] | null = null;
     for (const e of this.holds) {
       const h = e[1];
@@ -255,7 +292,10 @@ export class ProgramKeeper {
     this.n = -1;
   }
 
-  /** Lets every idle program go now (for example when leaving a level for good). Programs in use stay. */
+  /**
+   * Lets every idle program go now (for example when leaving a level for good), and the ShaderMaterials kept by
+   * `keepShaderSources` with them. Programs in use stay.
+   */
   releaseIdle(): void {
     if (this.on) this.sweep(performance.now(), true);
   }

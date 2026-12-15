@@ -29,6 +29,35 @@ describe('singlePassGlows', () => {
     expect(leaf.forceSinglePass).toBe(true);
   });
 
+  it('keeps an explicit true that was set while the rule already applied', () => {
+    const m = new THREE.MeshBasicMaterial({ transparent: true, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
+    m.forceSinglePass = true;
+    m.blending = THREE.NormalBlending;
+    expect(m.forceSinglePass).toBe(true);
+    const viaOptions = new THREE.MeshBasicMaterial({ blending: THREE.AdditiveBlending, depthWrite: false, forceSinglePass: true });
+    viaOptions.blending = THREE.NormalBlending;
+    expect(viaOptions.forceSinglePass).toBe(true);
+    expect(viaOptions.clone().forceSinglePass).toBe(true);
+    m.forceSinglePass = false;
+    expect(m.forceSinglePass).toBe(false);
+  });
+
+  it('does not turn the rule into an explicit true in clone(), copy() or toJSON()', () => {
+    const glow = new THREE.MeshBasicMaterial({ blending: THREE.AdditiveBlending, depthWrite: false });
+    const twin = glow.clone();
+    expect(twin.forceSinglePass).toBe(true);
+    twin.blending = THREE.NormalBlending;
+    expect(twin.forceSinglePass).toBe(false);
+    const copied = new THREE.MeshBasicMaterial().copy(glow);
+    copied.depthWrite = true;
+    expect(copied.forceSinglePass).toBe(false);
+    expect(glow.toJSON().forceSinglePass).toBe(false);
+    const loaded = new THREE.MaterialLoader().parse(glow.toJSON());
+    expect(loaded.forceSinglePass).toBe(true);
+    loaded.blending = THREE.NormalBlending;
+    expect(loaded.forceSinglePass).toBe(false);
+  });
+
   it('survives clone() and toJSON()', () => {
     const glow = new THREE.SpriteMaterial({ blending: THREE.AdditiveBlending, depthWrite: false });
     expect(glow.clone().forceSinglePass).toBe(true);

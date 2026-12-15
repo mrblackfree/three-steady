@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Fixes:
+
+- `GpuSweeper` counts `scene.background` and `scene.environment` as in use. Before, a data texture there (an HDR map, say), or an image texture with `images: true`, was disposed every `idleSeconds` and uploaded again; an environment also had its PMREM map made again each time.
+- `keepPrograms` with `keepShaderSources`: past `maxShaderSources`, the shader text disposed longest ago makes room for the new one (before, the first 64 texts were kept for good and later ones never). A kept `ShaderMaterial` is disposed for real once no material with its text has been disposed for `idleMs`, and by `releaseIdle()`; it no longer holds its uniforms and its program indefinitely.
+- `singlePassGlows`: `forceSinglePass = true` set on a material that was already additive and depth-free stays true when its blending changes later. `toJSON()` writes only the value you set, not the rule's.
+
 ## 0.1.0 (2026-12-05)
 
 First version, taken from the three.js code of You and Me Level Up:

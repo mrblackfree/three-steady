@@ -80,4 +80,18 @@ export function listenerOnAll(record: Record, counts: (o: object) => boolean): (
 
 /** Texture slots that three's built-in materials keep textures in. */
 export const TEXTURE_SLOTS = ['map', 'normalMap', 'emissiveMap', 'alphaMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'bumpMap', 'specularMap', 'gradientMap', 'lightMap', 'displacementMap', 'envMap', 'matcap',
-  'clearcoatMap', 'clearcoatNormalMap', 'clearcoatRoughnessMap', 'sheenColorMap', 'sheenRoughnessMap', 'transmissionMap', 'thicknessMap', 'specularIntensityMap', 'specularColorMap', 'iridescenceMap', 'iridescenceThicknessMap', 'anisotropyMap'] as const;
+  'clearcoatMap', 'clearcoatNormalMap', 'clearcoatRoughnessMap', 'sheenColorMap', 'sheenRoughnessMap', 'transmissionMap', 'thicknessMap', 'specularIntensityMap', 'specularColorMap', 'iridescenceMap', 'iridescenceThicknessMap', 'anisotropyMap',
+  // three r187+
+  'diffuseRoughnessMap'] as const;
+
+const slotsOf = new WeakMap<object, readonly string[]>();
+/**
+ * The texture slots a material has (its class defines them, `null` when empty), looked up once per material: reading
+ * only these is much cheaper than all of TEXTURE_SLOTS, most of which miss on any one material. A slot that was not on
+ * the material when first asked is not read.
+ */
+export function slotsOfMaterial(m: object): readonly string[] {
+  let s = slotsOf.get(m);
+  if (!s) slotsOf.set(m, (s = TEXTURE_SLOTS.filter((k) => k in m)));
+  return s;
+}

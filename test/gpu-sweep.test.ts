@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
 import { GpuSweeper } from '../src/gpu-sweep.js';
 
@@ -93,7 +93,10 @@ describe('GpuSweeper', () => {
     sweeper.update(scene, 1);
     scene.remove(...meshes);
     sweeper.update(scene, 1);
-    sweeper.update(scene, 1); // 2 s unseen: all 8 are due, 3 go now
+    sweeper.update(scene, 1); // 2 s unseen: all 8 are due; they wait one update (one frame of draws)
+    expect(freed.reduce((a, c) => a + c.n, 0)).toBe(0);
+    expect(sweeper.stats().pending).toBe(8);
+    sweeper.update(scene, 0.1); // 3 go now
     expect(freed.reduce((a, c) => a + c.n, 0)).toBe(3);
     expect(sweeper.stats().pending).toBe(5);
     // one of the waiting ones is back in the scene before its turn
@@ -168,5 +171,184 @@ describe('GpuSweeper', () => {
     expect(sweeper.stats().tracked).toBe(3);
     sweeper.dispose();
     expect(sweeper.stats().tracked).toBe(0);
+  });
+
+  it('spreads a look through a large scene over several updates', () => {
+    const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 2 });
+    const scene = new THREE.Scene();
+    const mat = new THREE.MeshBasicMaterial();
+    for (let i = 0; i < 2500; i++) scene.add(new THREE.Mesh(new THREE.BufferGeometry(), mat));
+    sweeper.update(scene, 1);
+    const first = sweeper.stats().tracked;
+    expect(first).toBeGreaterThan(0);
+    expect(first).toBeLessThan(2500);
+    sweeper.update(scene, 0.01);
+    sweeper.update(scene, 0.01);
+    expect(sweeper.stats().tracked).toBe(2500);
+    // nothing was due meanwhile
+    expect(sweeper.stats().disposed).toBe(0);
+  });
+
+  it('keeps what a long look saw at its start, however long the look takes', () => {
+    const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 1 });
+    const scene = new THREE.Scene();
+    const tex = new THREE.DataTexture(new Uint8Array(4), 1, 1);
+    const mat = new THREE.MeshBasicMaterial({ map: tex });
+    const geos = Array.from({ length: 3000 }, () => new THREE.BufferGeometry());
+    for (const g of geos) scene.add(new THREE.Mesh(g, mat));
+    const gone = [tex, geos[0], geos[1]].map(disposals);
+    // half-second steps: a look through 3,000 objects takes three of them, 1.5 s
+    for (let i = 0; i < 12; i++) sweeper.update(scene, 0.5);
+    expect(gone.map((g) => g.n)).toEqual([0, 0, 0]);
+    expect(sweeper.stats().disposed).toBe(0);
+  });
+
+  it('keeps disposing while something new is found at every update', () => {
+    const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 1, disposePerUpdate: 4 });
+    const scene = new THREE.Scene();
+    let mesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial());
+    scene.add(mesh);
+    for (let i = 0; i < 20; i++) {
+      sweeper.update(scene, 1);
+      // a new mesh every second: every look finds one more geometry gone
+      scene.remove(mesh);
+      mesh = new THREE.Mesh(new THREE.BufferGeometry(), mesh.material);
+      scene.add(mesh);
+    }
+    expect(sweeper.stats().disposed).toBeGreaterThanOrEqual(15);
+    expect(sweeper.stats().pending).toBeLessThanOrEqual(2);
+  });
+
+  it('keeps a queued geometry that a later look finds back in the scene, however long that look takes', () => {
+    const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 1, disposePerUpdate: 1 });
+    const scene = new THREE.Scene();
+    const mat = new THREE.MeshBasicMaterial();
+    const a = new THREE.Mesh(new THREE.BufferGeometry(), mat), b = new THREE.Mesh(new THREE.BufferGeometry(), mat);
+    scene.add(a, b);
+    sweeper.update(scene, 1);
+    scene.remove(a, b);
+    sweeper.update(scene, 1.5); // both are due: queued
+    expect(sweeper.stats().pending).toBe(2);
+    // b comes back at the start of a large scene: the look through it takes three updates of 0.6 s, longer than idleSeconds
+    for (let i = 0; i < 2300; i++) scene.add(new THREE.Mesh(new THREE.BufferGeometry(), mat));
+    scene.children.unshift(b);
+    b.parent = scene;
+    const gone = disposals(b.geometry);
+    for (let i = 0; i < 8; i++) sweeper.update(scene, 0.6);
+    expect(gone.n).toBe(0);
+  });
+
+  it('with idleSeconds 0, keeps what the look itself saw', () => {
+    const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 0 });
+    const scene = new THREE.Scene();
+    const mesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial());
+    scene.add(mesh);
+    const gone = disposals(mesh.geometry);
+    for (let i = 0; i < 5; i++) {
+      sweeper.update(scene, 1);
+      sweeper.update(scene, 0);
+    }
+    expect(gone.n).toBe(0);
+  });
+
+  it('with watch(), a queued texture uploaded again through initTexture is kept', () => {
+    const renderer = {
+      render() {},
+      renderBufferDirect() {},
+      initTexture(t: THREE.Texture) {
+        // three adds its listener only the first time
+        if (!t.hasEventListener('dispose', listener)) t.addEventListener('dispose', listener);
+      },
+    } as unknown as THREE.WebGLRenderer;
+    const listener = () => {};
+    const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 1 }).watch(renderer);
+    const t = bigData();
+    renderer.initTexture(t);
+    const gone = disposals(t);
+    const scene = new THREE.Scene();
+    sweeper.update(scene, 2); // unseen for 2 s: queued
+    expect(sweeper.stats().pending).toBe(1);
+    renderer.initTexture(t); // uploaded again: in use
+    sweeper.update(scene, 0.01);
+    expect(gone.n).toBe(0);
+    sweeper.dispose();
+  });
+
+  it('with watch(), notes textures uploaded ahead of their draw (initTexture)', () => {
+    const renderer = {
+      render() {},
+      renderBufferDirect() {},
+      // three adds its dispose listener when it uploads a texture
+      initTexture(t: THREE.Texture) {
+        t.addEventListener('dispose', () => {});
+      },
+    } as unknown as THREE.WebGLRenderer;
+    const sweeper = new GpuSweeper().watch(renderer);
+    const t = bigData();
+    renderer.initTexture(t);
+    expect(sweeper.stats().tracked).toBe(1);
+    sweeper.dispose();
+    expect((renderer as unknown as { initTexture: unknown }).initTexture).not.toBe(undefined);
+  });
+
+  it('with watch(), keeps a texture that is set only while drawing (onBeforeRender)', () => {
+    const scene = new THREE.Scene();
+    const cam = new THREE.PerspectiveCamera();
+    const mat = new THREE.MeshBasicMaterial();
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(), mat);
+    scene.add(mesh);
+    const swapped = bigData();
+    let uploaded = false;
+    // a renderer that draws the mesh with its texture set for the draw only
+    const renderer = {
+      render(this: THREE.WebGLRenderer, s: THREE.Scene, c: THREE.Camera) {
+        mat.map = swapped;
+        // three adds its listener when it uploads the texture: that is how the sweeper notes it
+        if (!uploaded) swapped.addEventListener('dispose', () => {});
+        uploaded = true;
+        this.renderBufferDirect(c, s, mesh.geometry, mat, mesh, null as unknown as THREE.GeometryGroup);
+        mat.map = null;
+      },
+      renderBufferDirect() {},
+    } as unknown as THREE.WebGLRenderer;
+    const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 2 }).watch(renderer);
+    const gone = disposals(swapped);
+    try {
+      for (let i = 0; i < 40; i++) {
+        sweeper.update(scene, 0.25);
+        renderer.render(scene, cam);
+      }
+      expect(gone.n).toBe(0);
+    } finally {
+      sweeper.dispose();
+    }
+  });
+
+  it('while a batch waits, looks through the scene again only when no renderer is watched', () => {
+    const count = (watch: boolean) => {
+      const sweeper = new GpuSweeper({ everySeconds: 2, idleSeconds: 2, disposePerUpdate: 1 });
+      if (watch) sweeper.watch({ render() {}, renderBufferDirect() {} } as unknown as THREE.WebGLRenderer);
+      const scene = new THREE.Scene();
+      const mat = new THREE.MeshBasicMaterial();
+      const meshes = Array.from({ length: 60 }, () => new THREE.Mesh(new THREE.BufferGeometry(), mat));
+      scene.add(...meshes);
+      sweeper.update(scene, 2);
+      scene.remove(...meshes.slice(10));
+      sweeper.update(scene, 2); // the 50 removed are due
+      const spy = vi.spyOn(GpuSweeper.prototype as unknown as { seeObject: () => void }, 'seeObject');
+      try {
+        for (let i = 0; i < 20; i++) sweeper.update(scene, 0.05);
+        expect(sweeper.stats().disposed).toBe(20);
+        return spy.mock.calls.length;
+      } finally {
+        spy.mockRestore();
+        sweeper.dispose();
+      }
+    };
+    expect(count(true)).toBe(0);
+    // scene + 10 meshes, every quarter second (3 or 4 times in one second of float steps)
+    const relooked = count(false);
+    expect(relooked % 11).toBe(0);
+    expect(relooked).toBeGreaterThanOrEqual(33);
   });
 });

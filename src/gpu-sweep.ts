@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { ownListeners, TEXTURE_SLOTS as SLOTS } from './internal.js';
+import { ownListeners, slotsOfMaterial, TEXTURE_SLOTS as SLOTS } from './internal.js';
 
 /**
  * Why this exists
@@ -26,9 +26,12 @@ import { ownListeners, TEXTURE_SLOTS as SLOTS } from './internal.js';
  * geometry only once.
  *
  * While a batch is being disposed, the sweeper checks again before each part: with `watch()`, whatever the renderer draws
- * (its geometry, its material's textures, the textures on the object) counts as in use at once; without it, the scene
- * is looked through again every quarter second, so something back for less than that may still go (and is uploaded
- * again when drawn, as before).
+ * (its geometry, and of the textures waiting in the batch those its material and the object hold) counts as in use at
+ * once; without it, the scene is looked through again every quarter second, so something back for less than that may
+ * still go (and is uploaded again when drawn, as before). A batch waits one update after the look that found it, so
+ * that with `watch()` a texture set only while drawing (in `onBeforeRender`) is seen drawn before anything goes.
+ *
+ * A look is spread over updates (about a thousand objects each), so a large scene costs no single frame much.
  *
  * Which textures are swept: canvas textures, data textures (except small ones such as bone textures) and textures
  * you mark with `texture.userData.sweep = true`; with `images: true` also image textures (`HTMLImageElement`,
@@ -62,11 +65,14 @@ export interface GpuSweeperStats {
 type Resource = THREE.BufferGeometry | THREE.Texture;
 type Render = THREE.WebGLRenderer['render'];
 type Draw = THREE.WebGLRenderer['renderBufferDirect'];
+type InitTexture = (texture: THREE.Texture) => void;
 interface Watch {
   render: Render;
   draw: Draw;
+  init?: InitTexture;
   wrapped?: Render;
   wrappedDraw?: Draw;
+  wrappedInit?: InitTexture;
   /** False after dispose(): a wrapper that something else wrapped since stays in the chain, doing nothing. */
   live: boolean;
 }
@@ -90,6 +96,9 @@ type Holder = THREE.Object3D & {
   customDepthMaterial?: THREE.Material;
   customDistanceMaterial?: THREE.Material;
 };
+
+/** Objects looked at per update while a look through the scene is under way. */
+const LOOK_PER_UPDATE = 1000;
 
 /* ---- upload tracking: one hook on EventDispatcher, shared by every watching sweeper ---- */
 
@@ -141,7 +150,12 @@ export class GpuSweeper {
   /** Unseen for idleSeconds at a look; disposed a few per update, in the order they were found. */
   private queue: (Resource | null)[] = [];
   private head = 0;
-  private readonly queued = new Set<Resource>();
+  /** The resources in the queue, with when they had last been seen as they were queued: seen since means back in use. */
+  private readonly queued = new Map<Resource, number>();
+  /** Per queue slot, the update that queued it: it is disposed at a later update, after a frame of draws. */
+  private queueTick: number[] = [];
+  /** Updates so far. */
+  private ticks = 0;
   /** Other scenes the watched renderer drew since the last look (a mini-game's scene, a second view). */
   private drawn = new Set<THREE.Object3D>();
   private watched = new Map<THREE.WebGLRenderer, Watch>();
@@ -150,9 +164,17 @@ export class GpuSweeper {
   private readonly forget: (this: Resource) => void;
   /** Materials already looked through during the current look (a material shared by many meshes is read once). */
   private readonly mats = new Set<THREE.Material>();
-  /** Clock of the last look through the scene. */
+  /** Clock of the last look through the scene (when it started). */
   private noted = 0;
-  private readonly see = (o: THREE.Object3D) => this.seeObject(o as Holder);
+  /** Objects the look under way has still to look at. */
+  private readonly stack: THREE.Object3D[] = [];
+  private looking = false;
+  /** Whether the look under way ends by picking what to dispose (false: a re-look while a batch waits). */
+  private expire = false;
+  /** Textures among the waiting batch: draws are read for textures only while there are some. */
+  private queuedTextures = 0;
+  /** True while a draw is read: only textures waiting in the batch count (the rest is for the looks). */
+  private onlyQueued = false;
 
   constructor(options: GpuSweeperOptions = {}) {
     this.every = options.everySeconds ?? 6;
@@ -216,10 +238,34 @@ export class GpuSweeper {
       }
       return draw.call(this, camera, scene, geometry, material, object, group);
     } as Draw;
+    // a texture uploaded ahead of its draw (by a CompileBudget, or by you) is noted too
+    const r = renderer as unknown as { initTexture?: InitTexture };
+    const init = r.initTexture;
+    if (typeof init === 'function') {
+      w.init = init;
+      w.wrappedInit = function (this: unknown, texture: THREE.Texture) {
+        if (!w.live) return init.call(this, texture);
+        const was = drawing;
+        drawing = self;
+        try {
+          return init.call(this, texture);
+        } finally {
+          drawing = was;
+          // uploaded again (three adds no listener then): in use now
+          self.noteInit(texture);
+        }
+      };
+      r.initTexture = w.wrappedInit;
+    }
     renderer.render = w.wrapped;
     renderer.renderBufferDirect = w.wrappedDraw;
     this.watched.set(renderer, w);
     return this;
+  }
+
+  /** @internal A texture `initTexture` was called for: one already tracked is in use now. */
+  noteInit(t: THREE.Texture): void {
+    if (t && this.seen.has(t)) this.seen.set(t, this.clock);
   }
 
   /** @internal Called from the upload hook. */
@@ -253,13 +299,42 @@ export class GpuSweeper {
     this.seen.set(r, this.clock);
   }
 
-  private note(scene: THREE.Object3D, extra?: Iterable<THREE.Object3D>) {
+  /** Starts a look through `scene`, the other scenes drawn since the last one and `extra` (done over the next updates by {@link step}). */
+  private begin(scene: THREE.Object3D, extra: Iterable<THREE.Object3D> | undefined, expire: boolean) {
+    this.noted = this.clock;
+    this.expire = expire;
+    this.looking = true;
     this.mats.clear();
-    scene.traverse(this.see);
-    for (const s of this.drawn) if (s !== scene) s.traverse(this.see);
+    const s = this.stack;
+    s.length = 0;
+    if (extra) for (const o of extra) s.push(o);
+    for (const d of this.drawn) if (d !== scene) s.push(d);
     this.drawn.clear();
-    if (extra) for (const o of extra) o.traverse(this.see);
+    s.push(scene);
+  }
+
+  /** Looks at up to LOOK_PER_UPDATE more objects; at the end of a periodic look, queues what has been unseen for idleSeconds. */
+  private step() {
+    const s = this.stack;
+    for (let n = LOOK_PER_UPDATE; n > 0 && s.length; n--) {
+      const o = s.pop()!;
+      this.seeObject(o as Holder);
+      const c = o.children;
+      for (let i = c.length - 1; i >= 0; i--) s.push(c[i]);
+    }
+    if (s.length) return;
+    this.looking = false;
     this.mats.clear();
+    if (!this.expire) return;
+    // unseen since before the look began (it can take several updates: what it saw at its start is in use)
+    for (const [r, at] of this.seen) {
+      if (at < this.noted && this.noted - at >= this.idle && !this.queued.has(r)) {
+        this.queued.set(r, at);
+        this.queue.push(r);
+        this.queueTick.push(this.ticks);
+        if ((r as THREE.Texture).isTexture) this.queuedTextures++;
+      }
+    }
   }
 
   private seeObject(x: Holder) {
@@ -292,7 +367,13 @@ export class GpuSweeper {
   }
 
   private seeTexture(t: unknown) {
-    if (t && (t as THREE.Texture).isTexture && this.owns(t as THREE.Texture)) this.mark(t as THREE.Texture);
+    if (!t || !(t as THREE.Texture).isTexture) return;
+    if (this.onlyQueued) {
+      // a draw while a batch waits: one of the waiting textures (not disposed by its owner meanwhile) is in use
+      if (this.queued.has(t as THREE.Texture) && this.seen.has(t as THREE.Texture)) this.seen.set(t as THREE.Texture, this.clock);
+      return;
+    }
+    if (this.owns(t as THREE.Texture)) this.mark(t as THREE.Texture);
   }
 
   private seeMaterial(m: THREE.Material) {
@@ -302,23 +383,29 @@ export class GpuSweeper {
   }
 
   /**
-   * A draw while a batch waits: its material's textures and the textures on the object are in use. Read at every draw,
+   * A draw while textures wait in the batch: those its material and the object hold are in use. Read at every draw,
    * since a material's textures can change between two draws of it (a uniform set in onBeforeRender).
    */
   private seeDrawn(o: Holder, m: THREE.Material) {
-    this.scanMaterial(m);
-    if (o.skeleton) this.seeTexture(o.skeleton.boneTexture);
-    if (o.isInstancedMesh) this.seeTexture(o.morphTexture);
-    if (o.isBatchedMesh) {
-      this.seeTexture(o._matricesTexture);
-      this.seeTexture(o._indirectTexture);
-      this.seeTexture(o._colorsTexture);
+    if (!this.queuedTextures) return;
+    this.onlyQueued = true;
+    try {
+      this.scanMaterial(m, slotsOfMaterial(m));
+      if (o.skeleton) this.seeTexture(o.skeleton.boneTexture);
+      if (o.isInstancedMesh) this.seeTexture(o.morphTexture);
+      if (o.isBatchedMesh) {
+        this.seeTexture(o._matricesTexture);
+        this.seeTexture(o._indirectTexture);
+        this.seeTexture(o._colorsTexture);
+      }
+    } finally {
+      this.onlyQueued = false;
     }
   }
 
-  private scanMaterial(m: THREE.Material) {
+  private scanMaterial(m: THREE.Material, names: readonly string[] = SLOTS) {
     const slots = m as unknown as Record<string, unknown>;
-    for (const k of SLOTS) this.seeTexture(slots[k]);
+    for (const k of names) this.seeTexture(slots[k]);
     // a shader material's own textures are in use too
     const u = (m as THREE.ShaderMaterial).uniforms;
     if (u) for (const k in u) this.seeValue(u[k]?.value, 0);
@@ -348,36 +435,37 @@ export class GpuSweeper {
    */
   update(scene: THREE.Object3D, deltaSeconds: number, extra?: Iterable<THREE.Object3D> | (() => Iterable<THREE.Object3D>)): void {
     this.clock += deltaSeconds;
-    if (this.clock >= this.next) {
-      this.next = this.clock + this.every;
-      this.noted = this.clock;
-      this.note(scene, typeof extra === 'function' ? extra() : extra);
-      for (const [r, at] of this.seen) {
-        if (this.clock - at >= this.idle && !this.queued.has(r)) {
-          this.queued.add(r);
-          this.queue.push(r);
-        }
+    this.ticks++;
+    if (!this.looking) {
+      if (this.clock >= this.next) {
+        this.next = this.clock + this.every;
+        this.begin(scene, typeof extra === 'function' ? extra() : extra, true);
+      } else if (this.head < this.queue.length && !this.watched.size && this.clock - this.noted >= 0.25) {
+        // a batch waits and no draw is watched: something may have come back since the look
+        this.begin(scene, typeof extra === 'function' ? extra() : extra, false);
       }
-    } else if (this.head < this.queue.length && this.clock - this.noted >= 0.25) {
-      // a batch waits: something may have come back since the look
-      this.noted = this.clock;
-      this.note(scene, typeof extra === 'function' ? extra() : extra);
     }
-    if (this.head < this.queue.length) this.drain();
+    if (this.looking) this.step();
+    // not while a look is under way (its answer is not in yet), nor in the update that queued an entry
+    if (!this.looking && this.head < this.queue.length && this.queueTick[this.head] < this.ticks) this.drain();
   }
 
   /** Disposes up to `disposePerUpdate` waiting resources that are still out of use. */
   private drain() {
-    const q = this.queue;
+    const q = this.queue, ticks = this.queueTick;
     let budget = this.perUpdate;
-    while (budget > 0 && this.head < q.length) {
+    // entries looked at, disposed or not (many came back: still a bounded update)
+    let looks = this.perUpdate * 8;
+    while (budget > 0 && looks-- > 0 && this.head < q.length && ticks[this.head] < this.ticks) {
       const r = q[this.head]!;
       // the slot lets go of it at once (the queue itself may live on for a while)
       q[this.head++] = null;
+      const was = this.queued.get(r);
       this.queued.delete(r);
+      if ((r as THREE.Texture).isTexture) this.queuedTextures--;
       const at = this.seen.get(r);
-      // drawn or seen again since, or disposed by its owner meanwhile
-      if (at === undefined || this.clock - at < this.idle) continue;
+      // drawn or seen again since it was queued, or disposed by its owner meanwhile
+      if (at === undefined || at !== was) continue;
       this.seen.delete(r);
       r.removeEventListener('dispose', this.forget as never);
       if ((r.userData as { keep?: boolean } | undefined)?.keep) continue;
@@ -387,12 +475,15 @@ export class GpuSweeper {
     }
     if (this.head >= q.length) {
       q.length = 0;
+      ticks.length = 0;
       this.head = 0;
     } else if (this.head >= 1024 && this.head * 2 >= q.length) {
       q.splice(0, this.head);
+      ticks.splice(0, this.head);
       this.head = 0;
     }
   }
+
 
   stats(): GpuSweeperStats {
     return { tracked: this.seen.size, disposed: this.disposed, pending: this.queue.length - this.head };
@@ -404,6 +495,8 @@ export class GpuSweeper {
       w.live = false;
       if (r.render === w.wrapped) r.render = w.render;
       if (r.renderBufferDirect === w.wrappedDraw) r.renderBufferDirect = w.draw;
+      const x = r as unknown as { initTexture?: InitTexture };
+      if (w.wrappedInit && x.initTexture === w.wrappedInit) x.initTexture = w.init;
       unhook();
     }
     this.watched.clear();
@@ -411,8 +504,13 @@ export class GpuSweeper {
     this.seen.clear();
     this.drawn.clear();
     this.queue = [];
+    this.queueTick = [];
     this.head = 0;
     this.queued.clear();
+    this.mats.clear();
+    this.queuedTextures = 0;
+    this.stack.length = 0;
+    this.looking = false;
   }
 }
 

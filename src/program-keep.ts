@@ -27,10 +27,12 @@ import { listenerOnAll, recordDisposeListeners } from './internal.js';
  * `idleMs` is disposed for real too (a kept material still holds its uniforms, textures included), and its program then
  * becomes an ordinary idle program.
  *
- * When a program is let go, three deletes it and walks its whole vertex-array table for it, so many at once make a
- * hitch: a sweep lets go of `releasePerSweep` at most, and only `releaseIdle()` (meant for behind a loading cover)
- * lets go of all of them in one go. A program counts as idle from the moment its last material lets go of it, even when
- * that happens between two sweeps.
+ * When a program is let go, three deletes it and walks its whole vertex-array table for it (every geometry and object it
+ * drew), so many at once make a hitch: idle programs are let go one at a time, oldest first, at most one per frame (one
+ * task: all the renders of one `requestAnimationFrame` callback; a game making new programs faster than that keeps more
+ * than `maxIdle` for a while), and only `releaseIdle()` (meant
+ * for behind a loading cover) lets go of all of them in one go. A program counts as idle from the moment its last
+ * material lets go of it; the idle ones are kept in that order, so finding the oldest costs nothing.
  *
  * The renderer's dispose handler is learned from the first material three compiles after the keeper starts, so the
  * keeper makes no program of its own. Programs linked before that are held from then on.
@@ -44,10 +46,8 @@ export interface ProgramKeepOptions {
   maxIdle?: number;
   /** An idle program unused this long is let go, in ms; so is a kept ShaderMaterial (see `keepShaderSources`). Default 10 minutes. */
   idleMs?: number;
-  /** How often idle programs are looked at, in ms. Default 2000. */
+  /** How often idle programs and kept shader texts are checked against `idleMs`, in ms. Default 2000. */
   sweepMs?: number;
-  /** Idle programs let go in one sweep at most (each one makes three walk its vertex-array table). Default 8. */
-  releasePerSweep?: number;
   /** Keep `ShaderMaterial` shader ids alive across dispose (see the notes above). Default true. */
   keepShaderSources?: boolean;
   /** Shader texts kept at most by `keepShaderSources`; past it, the text disposed longest ago is let go. Default 64. */
@@ -219,6 +219,15 @@ type Compile = THREE.WebGLRenderer['compile'];
 /** Keeps shader programs linked after their materials are disposed. See the notes at the top of this file. */
 export class ProgramKeeper {
   private holds = new Map<Prog, Hold>();
+  /** The held programs no material uses, in the order they became idle (oldest first). */
+  private readonly idle = new Map<Prog, Hold>();
+  /** The oldest idle program was past idleMs at the last sweep: they are let go, one per frame, until none is. */
+  private expiring = false;
+  /** A program was let go in this task (one frame: its renders and compiles let go of one at most). */
+  private releasedNow = false;
+  private readonly taskEnded = () => {
+    this.releasedNow = false;
+  };
   /** The `info.programs` array the holds belong to: a new array means a new context and a new program cache. */
   private list: Prog[] | null = null;
   private n = -1;
@@ -238,13 +247,11 @@ export class ProgramKeeper {
   private readonly maxIdle: number;
   private readonly idleMs: number;
   private readonly sweepMs: number;
-  private readonly releasePerSweep: number;
 
   constructor(private readonly renderer: THREE.WebGLRenderer, options: ProgramKeepOptions = {}) {
     this.maxIdle = options.maxIdle ?? 96;
     this.idleMs = options.idleMs ?? 10 * 60_000;
     this.sweepMs = options.sweepMs ?? 2000;
-    this.releasePerSweep = Math.max(1, options.releasePerSweep ?? 8);
     const list = programsOf(renderer);
     this.atStart = new Set(list ?? []);
     if (!Array.isArray(list) || typeof propsOf(renderer)?.get !== 'function') return;
@@ -298,15 +305,25 @@ export class ProgramKeeper {
     const h: Hold = { holder, idle: 0 };
     // three counts a program's users in usedTimes (++ when a material takes it, -- when one lets go). Watching the
     // count gives the exact moment the program went idle, also when a material took it and let go of it between two
-    // sweeps, which a look every sweepMs would miss (the program would look idle all along and be let go while in use).
+    // looks, which a look now and then would miss (the program would look idle all along and be let go while in use).
+    // The idle ones are kept in the order they went idle, so the oldest is always the first.
     let used = p.usedTimes;
     Object.defineProperty(p, 'usedTimes', {
       configurable: true,
       enumerable: true,
       get: () => used,
       set: (v: number) => {
-        if (v > used) h.idle = 0;
-        else if (v === 1) h.idle = performance.now();
+        // (a hold of a lost context's cache, or one let go: nothing more to track)
+        if (this.holds.get(p) === h) {
+          if (v > used) {
+            h.idle = 0;
+            this.idle.delete(p);
+          } else if (v === 1) {
+            h.idle = performance.now();
+            this.idle.delete(p);
+            this.idle.set(p, h);
+          }
+        }
         used = v;
       },
     });
@@ -328,6 +345,8 @@ export class ProgramKeeper {
         // First call, or a restored context: old holds point into a dead cache, so they are dropped, not disposed.
         const first = this.list === null;
         this.holds.clear();
+        this.idle.clear();
+        this.expiring = false;
         this.list = list;
         if (first) {
           for (const p of list) {
@@ -352,35 +371,39 @@ export class ProgramKeeper {
     }
     const now = performance.now();
     if (now - this.sweptAt >= this.sweepMs) this.sweep(now);
+    // one program per frame (task) at most, past maxIdle or idleMs
+    if ((this.expiring || this.idle.size > this.maxIdle) && !this.releasedNow) this.releaseOldest(now);
   }
 
-  private sweep(now: number, all = false) {
+  /** Now and then: kept ShaderMaterials past idleMs are disposed for real (their programs become idle), and idle programs are checked against idleMs. */
+  private sweep(now: number) {
     this.sweptAt = now;
-    // kept ShaderMaterials past idleMs are disposed for real first, so their programs count as idle below
-    if (this.sources) trimShaderSources(now, all ? 0 : this.idleMs, all ? this.renderer : undefined);
-    let idle: [Prog, Hold][] | null = null;
-    for (const e of this.holds) {
-      const h = e[1];
-      if (e[0].usedTimes > 1) h.idle = 0;
-      else {
-        if (!h.idle) h.idle = now;
-        (idle ??= []).push(e);
-      }
+    if (this.sources) trimShaderSources(now, this.idleMs);
+    this.expiring = false;
+    for (const [, h] of this.idle) {
+      this.expiring = now - h.idle >= this.idleMs;
+      break;
     }
-    if (!idle) return;
-    let over = all ? idle.length : idle.length - this.maxIdle;
-    if (over <= 0 && !idle.some((e) => now - e[1].idle >= this.idleMs)) return;
-    idle.sort((a, b) => a[1].idle - b[1].idle);
-    // the rest waits for the next sweeps
-    let left = all ? Infinity : this.releasePerSweep;
-    for (const [p, h] of idle) {
-      if (left-- <= 0 || (over <= 0 && now - h.idle < this.idleMs)) break;
-      this.holds.delete(p);
-      // → the renderer's handler → releaseProgram: usedTimes reaches 0, the program leaves the cache and is deleted
-      h.holder.dispose();
-      this.freed++;
-      over--;
+  }
+
+  /** Lets the oldest idle program go if it is past maxIdle or idleMs. */
+  private releaseOldest(now: number) {
+    for (const [p, h] of this.idle) {
+      if (this.idle.size <= this.maxIdle && now - h.idle < this.idleMs) break;
+      this.letGo(p, h);
+      this.releasedNow = true;
+      queueMicrotask(this.taskEnded);
+      return;
     }
+    this.expiring = false;
+  }
+
+  private letGo(p: Prog, h: Hold) {
+    this.holds.delete(p);
+    this.idle.delete(p);
+    // → the renderer's handler → releaseProgram: usedTimes reaches 0, the program leaves the cache and is deleted
+    h.holder.dispose();
+    this.freed++;
     // the list changed under the cheap check in tick()
     this.n = -1;
   }
@@ -390,13 +413,15 @@ export class ProgramKeeper {
    * `keepShaderSources` with them. Programs in use stay.
    */
   releaseIdle(): void {
-    if (this.on) this.sweep(performance.now(), true);
+    if (!this.on) return;
+    // the kept ShaderMaterials first, so their programs are idle too
+    if (this.sources) trimShaderSources(performance.now(), 0, this.renderer);
+    for (const [p, h] of [...this.idle]) this.letGo(p, h);
+    this.expiring = false;
   }
 
   stats(): ProgramKeepStats {
-    let idle = 0;
-    for (const [p] of this.holds) if (p.usedTimes <= 1) idle++;
-    return { on: this.on, held: this.holds.size, idle, made: this.made, freed: this.freed };
+    return { on: this.on, held: this.holds.size, idle: this.idle.size, made: this.made, freed: this.freed };
   }
 
   /** Stops keeping: idle programs are released, the renderer's methods are put back. */
@@ -409,8 +434,10 @@ export class ProgramKeeper {
     // usedTimes becomes a plain property again
     for (const p of this.holds.keys()) Object.defineProperty(p, 'usedTimes', { value: p.usedTimes, writable: true, configurable: true, enumerable: true });
     // only holders of the current cache: older ones belong to a lost context
-    if (this.list === programsOf(r)) for (const h of this.holds.values()) h.holder.dispose();
+    const holds = [...this.holds.values()];
     this.holds.clear();
+    this.idle.clear();
+    if (this.list === programsOf(r)) for (const h of holds) h.holder.dispose();
     if (this.sources) releaseShaderSources(r);
     this.sources = false;
   }

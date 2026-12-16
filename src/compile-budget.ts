@@ -26,10 +26,15 @@ import { listenerOnAll, ownListeners, recordDisposeListeners, TEXTURE_SLOTS } fr
  * for several of its materials (groups) gets them all in one frame or waits.
  *
  * It also spreads uploads: geometries and textures going to the GPU for the first time, at most
- * `uploadBytesPerFrame` a frame (the first of each frame always goes, and a material's turn brings its textures within
- * the same limit). An object whose geometry must wait is hidden by its layers (three uploads an object's buffers before
- * it looks at its material). A texture three did not upload after all (a slot the material's program does not sample)
- * is not counted again.
+ * `uploadBytesPerFrame` a frame (a single one larger than that goes alone, as the frame's first upload). A material's
+ * turn brings its new textures within the same limit; when they are more than that together, they are uploaded one at a
+ * time first (`renderer.initTexture`), and the material waits until the last of them. An object whose geometry must
+ * wait is hidden by its layers (three uploads an object's buffers before it looks at its material). A texture three did
+ * not upload for a material after all (a slot its program does not sample) is not counted again for that material.
+ *
+ * The renders of one frame share its allowance: those in one task (one `requestAnimationFrame` callback drawing the
+ * world, then a HUD or a minimap), until a scene is drawn a second time, which starts the next frame. After `stop()`
+ * the budget ends once no scene drawn in the last second has anything waiting.
  *
  * Hidden materials and objects are shown again right after the frame. The budget looks at objects the way three is
  * about to draw them: world matrices of this frame, LOD levels picked for this camera, an array material through its
@@ -215,6 +220,8 @@ function firstUploadBytes(props: Props, t: unknown): number {
   const x = t as THREE.Texture & { isRenderTargetTexture?: boolean; isCompressedTexture?: boolean; mipmaps?: { data?: ArrayBufferView }[] };
   if (!x || !x.isTexture || x.isRenderTargetTexture || x.version === 0) return 0;
   if (props.get(x).__webglInit !== undefined) return 0;
+  // three skips an image that is not loaded yet (and warns): nothing goes to the GPU
+  if ((x.image as { complete?: boolean } | null)?.complete === false) return 0;
   const images = (Array.isArray(x.image) ? x.image : [x.image]) as ({ data?: ArrayBufferView; width?: number; height?: number; depth?: number; videoWidth?: number; videoHeight?: number; mipmaps?: { data?: ArrayBufferView }[] } | null)[];
   let n = 0;
   if (x.isCompressedTexture) {
@@ -248,8 +255,16 @@ class View {
 
   /** The layers three tests objects and lights against: the camera's, or in WebXR the XR camera's. */
   layers: THREE.Layers | null = null;
+  /**
+   * Objects whose world matrix is up to date for this frame (each is updated once, however many children it has), and
+   * whether it changed: then its children's change too, static ones included, as `scene.updateMatrixWorld()` does.
+   */
+  private readonly current = new Map<THREE.Object3D, boolean>();
+  private readonly chain: THREE.Object3D[] = [];
 
   set(renderer: THREE.WebGLRenderer, scene: THREE.Object3D, camera: THREE.Camera) {
+    this.current.clear();
+    this.chain.length = 0;
     this.camera = camera;
     this.layers = camera.layers;
     this.matrices = scene.matrixWorldAutoUpdate === true;
@@ -264,7 +279,7 @@ class View {
     // as render() does: a camera without a parent is updated there, one with a parent by the scene's update
     if (camera.parent === null) {
       if (camera.matrixWorldAutoUpdate === true) camera.updateMatrixWorld();
-    } else if (this.matrices) camera.updateWorldMatrix(true, false);
+    } else if (this.matrices) this.updateWorld(camera);
     this.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     this.frustum.setFromProjectionMatrix(this.viewProjection, THREE.WebGLCoordinateSystem, (camera as { reversedDepth?: boolean }).reversedDepth === true);
   }
@@ -272,7 +287,7 @@ class View {
   /** False for an object three will not draw with this camera (layers); picks an LOD's level first. */
   admit(o: Item): boolean {
     if (o.isLOD && o.autoUpdate === true && o.update && !this.loose) {
-      if (this.matrices) o.updateWorldMatrix(true, false);
+      if (this.matrices) this.updateWorld(o);
       o.update(this.camera!);
     }
     if (!drawable(o) || !o.material) return false;
@@ -288,8 +303,44 @@ class View {
 
   visible(o: Item): boolean {
     if (this.loose) return true;
-    if (this.matrices && o.frustumCulled) o.updateWorldMatrix(true, false);
+    if (this.matrices && o.frustumCulled) this.updateWorld(o);
     return inView(o, this.frustum);
+  }
+
+  /** Lets go of the frame's objects (nothing of a scene is held between frames). */
+  release() {
+    this.current.clear();
+    this.chain.length = 0;
+    this.camera = null;
+    this.layers = null;
+    this.override = null;
+  }
+
+  /**
+   * Brings the world matrix of `o` up to this frame, its parents' first, each object once per frame. As the scene's
+   * update in `render()` does, a parent whose matrix changed makes its children's change too, static ones included
+   * (`updateWorldMatrix(true, false)` alone would leave a static child where it was).
+   */
+  private updateWorld(o: THREE.Object3D) {
+    const chain = this.chain;
+    chain.length = 0;
+    let x: THREE.Object3D | null = o;
+    for (; x && !this.current.has(x); x = x.parent) chain.push(x);
+    let force = x ? this.current.get(x) === true : false;
+    try {
+      for (let j = chain.length - 1; j >= 0; j--) {
+        const c = chain[j];
+        // (a matrix that updates itself always counts as changed: updateMatrix() marks it so)
+        const dirty = c.matrixWorldNeedsUpdate;
+        force = force || c.matrixAutoUpdate || dirty;
+        (c.updateWorldMatrix as (parents: boolean, children: boolean, force?: boolean) => void)(false, false, force);
+        // left for the scene's update in render(): it brings this object's other children along
+        if (dirty) c.matrixWorldNeedsUpdate = true;
+        this.current.set(c, force);
+      }
+    } finally {
+      chain.length = 0;
+    }
   }
 }
 
@@ -308,6 +359,9 @@ interface SceneState {
   newest: number;
   staleBelow: number;
   change: number;
+  /** What waited after its last render, and when that was (performance.now()). */
+  waiting: number;
+  at: number;
 }
 
 /**
@@ -321,6 +375,8 @@ interface Known {
 
 /** Turns a material may have without getting its program; then it is let be (three draws it when it draws it). */
 const MAX_TRIES = 3;
+/** A scene not drawn for this long (ms) no longer keeps a stopping budget running. */
+const SCENE_GONE_MS = 1000;
 
 /** Spreads shader compiles and uploads over frames. See the notes at the top of this file. */
 export class CompileBudget {
@@ -328,8 +384,19 @@ export class CompileBudget {
   private ending = false;
   private run = 0;
   private changes = 0;
-  private waitingN = 0;
+  /** The scenes drawn in this run, with what each had waiting at its last render. */
+  private readonly runScenes = new Map<THREE.Object3D, SceneState>();
   private last = 0;
+  /** A frame is under way: its renders share one allowance. It ends with its task, or when a scene it drew is drawn again. */
+  private frameOpen = false;
+  private readonly frameScenes: THREE.Object3D[] = [];
+  private readonly frameEnded = () => {
+    this.frameOpen = false;
+    this.frameDone();
+  };
+  /** The frame's whole program allowance (an object needing more than is left waits for a frame's start). */
+  private full = 0;
+  private renderer: THREE.WebGLRenderer | null = null;
   private readonly perFrame: number;
   private readonly slowFrameMs: number;
   private readonly uploadBytes: number;
@@ -346,8 +413,10 @@ export class CompileBudget {
   /** Small ids for environments (part of an entry). */
   private readonly envIds = new WeakMap<object, number>();
   private nextEnv = 0;
-  /** Textures let through that three did not upload for that material (a slot its program does not sample), while nothing changed. */
-  private readonly unsampled = new WeakMap<THREE.Texture, { tv: number; m: THREE.Material; mv: number }>();
+  /** Per material, the textures let through that three did not upload for it (a slot its program does not sample), while neither changed. */
+  private readonly unsampled = new WeakMap<THREE.Material, WeakMap<THREE.Texture, number>>();
+  /** Textures `initTexture` did not upload (an image three cannot read yet), at their version then: not counted until they change. */
+  private readonly refused = new WeakMap<THREE.Texture, number>();
   /** Geometries let through that three did not upload (an object it did not draw after all): not counted again. */
   private readonly undrawn = new WeakSet<THREE.BufferGeometry>();
   /** The current renderer's geometry-dispose handler, and the listening that learns it. */
@@ -378,6 +447,11 @@ export class CompileBudget {
   private readonly pairMat: THREE.Material[] = [];
   private cur = 0;
   private readonly needs = new Map<THREE.Material, boolean>();
+  /** For materials that need no program: the entry three drew each with last, and the entries it has (looked up once per frame). */
+  private readonly nowEntry = new Map<THREE.Material, number>();
+  private readonly knownNow = new Map<THREE.Material, Known>();
+  /** Bytes of new textures per material, looked up once per frame. */
+  private readonly texBytes = new Map<THREE.Material, number>();
   /** Materials that need a program → whether one of their objects is in view. */
   private readonly fresh = new Map<THREE.Material, boolean>();
   /** Their objects in view, with each object's entry. */
@@ -448,7 +522,7 @@ export class CompileBudget {
     this.ending = false;
   }
 
-  /** Stops limiting once everything waiting in view has had its turn (never all the rest in one frame). */
+  /** Stops limiting once everything waiting in view, in every scene drawn lately, has had its turn (never all the rest in one frame). */
   stop(): void {
     if (this.on) this.ending = true;
   }
@@ -458,9 +532,13 @@ export class CompileBudget {
     return this.on;
   }
 
-  /** Materials and objects in view still waiting for a frame (0 when none, or when not running). */
+  /** Materials and objects in view still waiting for a frame, in the scenes drawn lately (0 when none, or when not running). */
   get waiting(): number {
-    return this.on ? this.waitingN : 0;
+    if (!this.on) return 0;
+    const now = performance.now();
+    let n = 0;
+    for (const st of this.runScenes.values()) if (now - st.at <= SCENE_GONE_MS) n += st.waiting;
+    return n;
   }
 
   /** Call right before `renderer.render(scene, camera)`, every frame. */
@@ -476,14 +554,28 @@ export class CompileBudget {
     this.listen(renderer);
     if (!this.on) return;
     const t = performance.now();
-    const slow = this.last > 0 && t - this.last > this.slowFrameMs;
-    this.last = t;
+    // the renders of one frame (the world, then a HUD or a minimap) share its allowance: a frame ends with its task, or
+    // when a scene it drew is drawn again
+    if (!this.frameOpen || this.frameScenes.includes(scene)) {
+      if (this.frameOpen) this.frameDone();
+      if (!this.on) return;
+      const slow = this.last > 0 && t - this.last > this.slowFrameMs;
+      this.last = t;
+      this.frameOpen = true;
+      this.frameScenes.length = 0;
+      queueMicrotask(this.frameEnded);
+      this.full = this.budget = slow ? 1 : this.perFrame;
+      this.bytes = this.uploadBytes;
+      this.uploaded = false;
+    }
+    this.frameScenes.push(scene);
+    this.renderer = renderer;
     const props = (this.props = renderer.properties as unknown as Props);
+    let st = this.scenes.get(scene);
+    if (!st) this.scenes.set(scene, (st = { run: 0, lights: new Int32Array(12), newest: -1, staleBelow: -1, change: 0, waiting: 0, at: 0 }));
     let waiting = 0;
     try {
       this.view.set(renderer, scene, camera);
-      let st = this.scenes.get(scene);
-      if (!st) this.scenes.set(scene, (st = { run: 0, lights: new Int32Array(12), newest: -1, staleBelow: -1, change: 0 }));
       this.st = st;
       this.lights.fill(0);
       scene.traverseVisible(this.visit);
@@ -495,9 +587,6 @@ export class CompileBudget {
       this.lightsHash = (h % 63) + 1;
       this.lightsChanged(props, st);
       this.limit = this.uploadBytes < Infinity;
-      this.bytes = this.uploadBytes;
-      this.uploaded = false;
-      const full = (this.budget = slow ? 1 : this.perFrame);
 
       // 1. geometries going to the GPU for the first time (three uploads them before it looks at the material)
       if (this.limit) {
@@ -530,7 +619,7 @@ export class CompileBudget {
         const i = this.pairObj[k], m = this.pairMat[k];
         if (this.vis[i] === 2) continue;
         let need = this.needs.get(m);
-        if (need === undefined) this.needs.set(m, (need = this.needsProgram(m, props.get(m))));
+        if (need === undefined) need = this.lookAt(m, props.get(m), st);
         const e = this.entry(m, objectKey(this.objs[i], m as Mat));
         if (need) {
           const v = this.inView(i);
@@ -542,12 +631,7 @@ export class CompileBudget {
           }
           continue;
         }
-        const p = props.get(m);
-        const known = this.knownOf(m);
-        // what three drew it with last (noted as known, so a budget started late learns it)
-        const now = this.entryOf(m, p);
-        if (!known.keys.includes(now)) this.remember(known, now);
-        if (e === now || known.keys.includes(e) || !this.inView(i)) continue;
+        if (e === this.nowEntry.get(m) || this.knownNow.get(m)!.keys.includes(e) || !this.inView(i)) continue;
         this.varObj.push(i);
         this.varMat.push(m);
         this.varKey.push(e);
@@ -568,7 +652,7 @@ export class CompileBudget {
         const i = this.varObj[k];
         let end = k, n = 0;
         for (; end < this.varObj.length && this.varObj[end] === i; end++) if (this.firstOf(k, end)) n += passes(this.varMat[end]);
-        if (n > 0 && (n <= this.budget || this.budget === full)) {
+        if (n > 0 && (n <= this.budget || this.budget === this.full)) {
           for (let j = k; j < end; j++) if (this.firstOf(k, j)) this.grant(this.varMat[j], this.varKey[j], i);
           this.budget = Math.max(0, this.budget - n);
         } else if (n > 0) {
@@ -584,7 +668,9 @@ export class CompileBudget {
         for (let k = 0; k < this.pairObj.length; k++) {
           const i = this.pairObj[k], m = this.pairMat[k];
           if (this.vis[i] === 2 || !m.visible || this.texturesLooked.has(m) || this.hiddenSet.has(this.objs[i])) continue;
-          const n = this.pendingTextures(m);
+          // looked up once per material and frame, however many of its objects are out of view
+          let n = this.texBytes.get(m);
+          if (n === undefined) this.texBytes.set(m, (n = this.pendingTextures(m)));
           if (n === 0) {
             this.texturesLooked.add(m);
             continue;
@@ -592,7 +678,10 @@ export class CompileBudget {
           // decided by an object of it in view
           if (!this.inView(i)) continue;
           this.texturesLooked.add(m);
-          if (n > 0 && (!this.uploaded || n <= this.bytes)) this.allow(n, m);
+          // again now: textures let through meanwhile for other materials no longer count
+          n = this.pendingTextures(m);
+          if (n === 0) continue;
+          if (n > 0 && this.texturesFit(n)) this.allow(m);
           else {
             this.hideMaterial(m);
             waiting++;
@@ -619,13 +708,42 @@ export class CompileBudget {
       waiting = 0;
     }
     this.clearFrame();
-    this.waitingN = waiting;
-    if (this.ending && !waiting) {
-      this.on = false;
-      this.ending = false;
-      this.last = 0;
-      this.tries = new WeakMap();
+    this.view.release();
+    st.waiting = waiting;
+    st.at = t;
+    this.runScenes.set(scene, st);
+  }
+
+  /**
+   * At the end of a frame (its task, or the same scene drawn again): forgets scenes not drawn for a second, and once
+   * stopping, stops if no scene drawn lately has anything waiting. Decided here, not after each render, so that a scene
+   * drawn later in the frame (a HUD after the world) counts.
+   */
+  private frameDone() {
+    if (!this.on) return;
+    const now = performance.now();
+    // the frame's own scenes are current, however long it took (a first frame on a phone can take seconds)
+    for (const s of this.frameScenes) {
+      const st = this.runScenes.get(s);
+      if (st) st.at = now;
     }
+    if (this.anyWaiting(now) || !this.ending) return;
+    this.on = false;
+    this.ending = false;
+    this.last = 0;
+    this.tries = new WeakMap();
+    this.runScenes.clear();
+    this.frameScenes.length = 0;
+    this.renderer = null;
+  }
+
+  private anyWaiting(now: number): boolean {
+    let any = false;
+    for (const [scene, st] of this.runScenes) {
+      if (now - st.at > SCENE_GONE_MS) this.runScenes.delete(scene);
+      else if (st.waiting) any = true;
+    }
+    return any;
   }
 
   /** Call right after `renderer.render(...)`, every frame: what was held back is shown again for whoever draws next. */
@@ -672,18 +790,19 @@ export class CompileBudget {
    * Returns how many of its objects wait (or 1 when the whole material waits).
    */
   private give(m: THREE.Material): number {
-    if (this.budget <= 0) {
+    const cost = passes(m);
+    // (a material needing more than the frame's whole allowance gets it at a frame's start)
+    if (this.budget <= 0 || (cost > this.budget && this.budget < this.full)) {
       this.hideMaterial(m);
       return 1;
     }
     const n = this.limit ? this.pendingTextures(m) : 0;
-    if (n < 0 || (n > 0 && this.uploaded && n > this.bytes)) {
+    if (n < 0 || (n > 0 && !this.texturesFit(n))) {
       this.hideMaterial(m);
       return 1;
     }
     this.texturesLooked.add(m);
-    if (n > 0) this.allow(n, m);
-    const cost = passes(m);
+    if (n > 0) this.allow(m);
     this.budget = Math.max(0, this.budget - cost);
     this.granted.push(m);
     // three makes programs per kind of object drawing it: the first comes with the turn, each other one counts
@@ -724,14 +843,46 @@ export class CompileBudget {
     return true;
   }
 
+  /**
+   * Whether the textures in `pending` (`n` bytes) can go to the GPU this frame together, with their material: within
+   * what is left of the frame's allowance, or a single texture alone as the frame's first upload. If not, those that fit
+   * are uploaded now, one by one (`renderer.initTexture`), and the material waits for the rest.
+   */
+  private texturesFit(n: number): boolean {
+    if (n <= this.bytes || (!this.uploaded && this.pending.length === 1)) return true;
+    const r = this.renderer as (THREE.WebGLRenderer & { initTexture?: (t: THREE.Texture) => void }) | null;
+    // (no initTexture: the textures go together as the frame's first upload)
+    if (typeof r?.initTexture !== 'function') return !this.uploaded;
+    for (const t of this.pending) {
+      const b = firstUploadBytes(this.props!, t);
+      if (this.uploaded && b > this.bytes) continue;
+      try {
+        r.initTexture(t);
+      } catch {
+        // (thrown: not counted again until it changes)
+      }
+      // three may upload nothing (an image it cannot read yet): such a texture holds nothing up until it changes
+      if (this.props!.get(t).__webglInit === undefined) {
+        this.refused.set(t, t.version);
+        continue;
+      }
+      this.textureOk.set(t, true);
+      this.bytes -= b;
+      this.uploaded = true;
+    }
+    // what is left (refused ones no longer count) may fit now
+    return this.pendingTextures(this.pendingMat!) === 0;
+  }
+
   /** Lets the textures in `pending` (of material `m`) go to the GPU this frame. */
-  private allow(n: number, m: THREE.Material) {
+  private allow(m: THREE.Material) {
+    if (!this.pending.length) return;
     for (const t of this.pending) {
       this.textureOk.set(t, true);
       this.allowed.push(t);
       this.allowedMat.push(m);
     }
-    this.bytes -= n;
+    this.bytes -= this.pendingBytes;
     this.uploaded = true;
   }
 
@@ -746,6 +897,25 @@ export class CompileBudget {
     } else if (p.__version !== m.version) return true;
     const st = this.st!;
     return !!p.needsLights && st.change > 0 && (p.lightsStateVersion ?? -1) < st.staleBelow && this.lightsTurn.get(m) !== st.change;
+  }
+
+  /**
+   * Once per material and frame: whether it needs a program. If not, the program three drew it with last is noted as
+   * known (so a budget started late learns it), and kept for its objects with the entries known.
+   */
+  private lookAt(m: THREE.Material, p: Kept, st: SceneState): boolean {
+    // the newest light state its lit programs were made for (a light change makes the older ones stale)
+    if (p.needsLights && typeof p.lightsStateVersion === 'number' && p.lightsStateVersion > st.newest) st.newest = p.lightsStateVersion;
+    const need = this.needsProgram(m, p);
+    this.needs.set(m, need);
+    if (!need) {
+      const known = this.knownOf(m);
+      const now = this.entryOf(m, p);
+      if (!known.keys.includes(now)) this.remember(known, now);
+      this.nowEntry.set(m, now);
+      this.knownNow.set(m, known);
+    }
+    return need;
   }
 
   /** The programs three has for `m`, forgotten when the material changed (a two-pass material changes every draw: kept). */
@@ -776,14 +946,16 @@ export class CompileBudget {
       st.staleBelow = -1;
       st.change = 0;
     }
-    for (let k = 0; k < this.pairMat.length; k++) {
-      const p = props.get(this.pairMat[k]);
-      if (p.needsLights && typeof p.lightsStateVersion === 'number' && p.lightsStateVersion > st.newest) st.newest = p.lightsStateVersion;
-    }
     let changed = false;
     for (let j = 0; j < 12; j++) if (this.lights[j] !== st.lights[j]) changed = true;
     st.lights.set(this.lights);
     if (!changed) return;
+    // the newest light state of the lit programs drawn so far (noted once per material in every frame by lookAt), and
+    // of this frame's materials, drawn last in another scene maybe
+    for (let k = 0; k < this.pairMat.length; k++) {
+      const p = props.get(this.pairMat[k]);
+      if (p.needsLights && typeof p.lightsStateVersion === 'number' && p.lightsStateVersion > st.newest) st.newest = p.lightsStateVersion;
+    }
     // three gives the new light state a version above every earlier one; with no lit material seen in this scene yet,
     // every lit program is taken as out of date (each still gets one turn only)
     st.staleBelow = st.newest >= 0 ? st.newest + 1 : Infinity;
@@ -827,9 +999,12 @@ export class CompileBudget {
     const x = t as THREE.Texture;
     const ok = this.textureOk.get(x);
     if (ok === false) this.pendingRefused = true;
-    if (ok !== undefined) return;
-    const u = this.unsampled.get(x), m = this.pendingMat!;
-    if (u && u.tv === x.version && u.m === m && u.mv === m.version) return;
+    if (ok !== undefined || this.refused.get(x) === x.version) return;
+    // let through for this material before and still not uploaded: none of its programs samples it, as long as the
+    // material has no change three has not drawn yet (a change that makes it sampled bumps the version; three bumps
+    // it on its own too, twice per draw of a transparent double-sided material, but then draws it at once)
+    const m = this.pendingMat!, u = this.unsampled.get(m)?.get(x);
+    if (u === x.version && this.props!.get(m).__version === m.version) return;
     const b = firstUploadBytes(this.props!, x);
     if (b > 0 && !this.pending.includes(x)) {
       this.pending.push(x);
@@ -915,7 +1090,10 @@ export class CompileBudget {
         }
         for (let j = 0; j < this.allowed.length; j++) {
           const t = this.allowed[j], m = this.allowedMat[j];
-          if (props.get(t).__webglInit === undefined) this.unsampled.set(t, { tv: t.version, m, mv: m.version });
+          if (props.get(t).__webglInit !== undefined) continue;
+          let w = this.unsampled.get(m);
+          if (!w) this.unsampled.set(m, (w = new WeakMap()));
+          w.set(t, t.version);
         }
         for (const g of this.letThrough) if (!this.isUploaded(g)) this.undrawn.add(g);
       }
@@ -958,6 +1136,9 @@ export class CompileBudget {
     this.pairObj.length = 0;
     this.pairMat.length = 0;
     this.needs.clear();
+    this.nowEntry.clear();
+    this.knownNow.clear();
+    this.texBytes.clear();
     this.fresh.clear();
     this.freshObj.length = 0;
     this.freshMat.length = 0;
@@ -1003,48 +1184,129 @@ const nextFrame = () =>
   });
 
 /**
- * Compiles a scene's programs one per frame by drawing it with only one new material shown, until every material in
- * the camera's view has a program, so that the scene's real first draw compiles nothing. Meant for a scene a second
- * renderer is about to show (a portrait, a minimap, a preview): this draws into that renderer's canvas. Each warm-up
- * frame draws only the objects of the material being compiled. Materials out of view are skipped: drawing them would
- * compile nothing. Resolves with the number of programs compiled.
+ * Compiles a scene's programs one per frame, so that the scene's real first draw compiles nothing. Meant for a scene a
+ * second renderer is about to show (a portrait, a minimap, a preview): this draws into that renderer's canvas.
+ *
+ * It looks at the scene once, then each warm-up frame draws a single object: one for each material in the camera's
+ * view that has no program yet and each kind of object drawing it (plain, skinned, instanced…, which three compiles
+ * apart). Every other object in the scene at that frame is hidden by its layers, so three neither compiles nor uploads
+ * anything else (but what three draws on its own: a transparent double-sided material is two programs, shadows and a
+ * background can bring theirs). Materials out of view are skipped: drawing them would compile nothing. Objects added
+ * to the scene meanwhile are not waited for (an object removed meanwhile is stood in for by another of its material
+ * and kind, if any), and a material that already has a program is not looked at (its other kinds of object compile
+ * when the scene is drawn). Resolves with how much `renderer.info.programs` grew.
+ *
+ * When it stops early (`maxFrames`, `cancelled`), what was left compiles when the scene is first drawn: draw those first
+ * frames with a {@link CompileBudget} to spread them too.
  */
 export async function warmScene(renderer: THREE.WebGLRenderer, scene: THREE.Object3D, camera: THREE.Camera, options: WarmSceneOptions = {}): Promise<number> {
   const props = renderer.properties as unknown as Props;
   const view = new View();
-  const tried = new Set<THREE.Material>();
-  const shown = new Set<THREE.Material>();
   const maxFrames = options.maxFrames ?? 120;
-  let next: THREE.Material | null = null;
+  // once: for each material without a program and kind of object, one object in view
+  const turns: { o: Item; m: THREE.Material; key: number }[] = [];
+  const kinds = new Map<THREE.Material, number[]>();
   const look = (o: Item, mat: THREE.Material | undefined) => {
     const m = view.own(mat);
-    if (!m) return;
-    shown.add(m);
-    if (next || tried.has(m) || hasProgram(props, m)) return;
-    if (view.visible(o)) next = m;
+    if (!m || hasProgram(props, m)) return;
+    const key = objectKey(o, m as Mat);
+    const seen = kinds.get(m);
+    if (seen?.includes(key) || !view.visible(o)) return;
+    if (seen) seen.push(key);
+    else kinds.set(m, [key]);
+    turns.push({ o, m, key });
   };
-  const visit = (o: THREE.Object3D) => {
+  // another object of material `m` and kind `key` in the scene (the one picked was removed meanwhile)
+  const another = (m: THREE.Material, key: number): Item | null => {
+    let found: Item | null = null;
+    view.set(renderer, scene, camera);
+    try {
+      scene.traverseVisible((o) => {
+        if (found || !view.admit(o as Item)) return;
+        eachMaterial(o as Item, (x, mat) => {
+          if (!found && view.own(mat) === m && objectKey(x, m as Mat) === key && view.visible(x)) found = x;
+        });
+      });
+    } finally {
+      view.release();
+    }
+    return found;
+  };
+  view.set(renderer, scene, camera);
+  scene.traverseVisible((o) => {
     if (view.admit(o as Item)) eachMaterial(o as Item, look);
+  });
+  view.release();
+  const programs = () => (renderer.info as unknown as { programs: unknown[] | null }).programs?.length ?? 0;
+  // what one frame hid, put back after it whatever happens: each layers object once (objects may share one)
+  const masks = new Map<THREE.Layers, number>();
+  const hidden: THREE.Material[] = [];
+  let shown: Item | null = null;
+  const hideOthers = (x: THREE.Object3D) => {
+    const l = x.layers;
+    if (x === shown || !drawable(x as Item) || l === shown!.layers || masks.has(l)) return;
+    const mask = l.mask;
+    try {
+      l.mask = 0;
+      masks.set(l, mask);
+    } catch {
+      // frozen: it is drawn
+    }
+  };
+  // the object's other materials (groups), hidden while it draws the one whose turn it is
+  let turn: THREE.Material | null = null;
+  const other = (_o: Item, mat: THREE.Material | undefined) => {
+    const x = view.own(mat);
+    if (!x || x === turn || !x.visible) return;
+    try {
+      x.visible = false;
+      hidden.push(x);
+    } catch {
+      // frozen: it is drawn
+    }
   };
   let compiled = 0;
-  for (let frame = 0; frame < maxFrames; frame++) {
+  for (let k = 0, frame = 0; k < turns.length && frame < maxFrames; k++) {
     if (options.cancelled?.()) break;
-    shown.clear();
-    next = null;
-    view.set(renderer, scene, camera);
-    scene.traverseVisible(visit);
-    const m = next as THREE.Material | null;
-    if (!m) break;
-    tried.add(m);
-    for (const other of shown) if (other !== m) other.visible = false;
+    const { m, key } = turns[k];
+    let o: Item | null = turns[k].o;
+    // gone from the scene meanwhile: another object of it, if there is one
+    if (!o.parent && o !== scene) o = another(m, key);
+    if (!o) continue;
+    frame++;
+    turn = m;
+    shown = o;
+    let failed = false;
     try {
+      if (o.material) eachMaterial(o, other);
+      // the scene as it is now (objects added meanwhile are hidden too), hidden ones included: an LOD shows another
+      // level during the render
+      scene.traverse(hideOthers);
+      const before = programs();
       renderer.render(scene, camera);
+      compiled += Math.max(0, programs() - before);
     } catch {
-      break;
+      failed = true;
     } finally {
-      for (const other of shown) other.visible = true;
+      for (const x of hidden) {
+        try {
+          x.visible = true;
+        } catch {
+          // made read-only meanwhile
+        }
+      }
+      hidden.length = 0;
+      for (const [l, mask] of masks) {
+        try {
+          l.mask = mask;
+        } catch {
+          // made read-only meanwhile
+        }
+      }
+      masks.clear();
+      shown = null;
     }
-    if (hasProgram(props, m)) compiled++;
+    if (failed) break;
     await nextFrame();
   }
   return compiled;

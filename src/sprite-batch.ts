@@ -102,6 +102,15 @@ export interface SpriteBatchOptions {
   renderOrder?: number;
 }
 
+/** Small ids for renderers (a batch notes which one draws it). */
+const rendererIds = new WeakMap<object, number>();
+let nextRendererId = 0;
+const rendererId = (r: object) => {
+  let id = rendererIds.get(r);
+  if (id === undefined) rendererIds.set(r, (id = ++nextRendererId));
+  return id;
+};
+
 /**
  * Many sprites, one draw call. Add the batch to your scene (or to a group in it) and get sprites from {@link SpriteBatch.addSprite}.
  * The batch reads its sprites once per frame, just before it is drawn.
@@ -120,8 +129,14 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
   private readonly ranges: { start: number; count: number }[];
   /** Sprites drawn at the last copy. */
   private drawnN = 0;
+  /** Per buffer, the first and last sprite whose values changed in this copy (reused every frame). */
+  private readonly lo = new Int32Array(4);
+  private readonly hi = new Int32Array(4);
   /** Copied this render by updateMatrixWorld(); onBeforeRender then has nothing to do. */
   private synced = false;
+  /** The renderer that draws the batch (id), and whether another one does too. */
+  private drawer = 0;
+  private shared = false;
 
   /** `texture0` is used by sprites added with texture 0, `texture1` (default: `texture0`) by sprites added with texture 1. */
   constructor(texture0: THREE.Texture, texture1: THREE.Texture | null = null, options: SpriteBatchOptions = {}) {
@@ -165,7 +180,21 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
     this.renderOrder = options.renderOrder ?? 0;
     // the late copy, for a scene whose world matrices are not updated by render() (matrixWorldAutoUpdate = false):
     // there the sprites are a frame late
-    this.onBeforeRender = () => {
+    this.onBeforeRender = (renderer) => {
+      // each renderer has its own copy of the buffers, but the update ranges are one: with two renderers, a range one
+      // of them uploaded and cleared would never reach the other, so from then on whole buffers are uploaded
+      if (renderer && !this.shared) {
+        const id = rendererId(renderer);
+        if (!this.drawer) this.drawer = id;
+        else if (id !== this.drawer) {
+          // the new one may have uploaded earlier without drawing (a hidden material): every buffer goes again, whole
+          this.shared = true;
+          for (const a of this.attrs) {
+            a.updateRanges.length = 0;
+            a.needsUpdate = true;
+          }
+        }
+      }
       if (!this.synced) this.sync();
       this.synced = false;
     };
@@ -216,10 +245,12 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
 
   /**
    * Copies the sprites into the instance buffers: only those shown and not faded out, packed from the start. A buffer
-   * is uploaded again only when one of its values changed, or when more sprites are shown than at the last upload.
+   * is uploaded again only when one of its values changed, and then only from its first changed sprite to its last; all
+   * of them when more sprites are shown than at the last upload.
    */
   private sync() {
     const P = this.pos.array as Float32Array, S = this.scl.array as Float32Array, M = this.misc.array as Float32Array, C = this.col.array as Float32Array;
+    const lo = this.lo, hi = this.hi;
     let n = 0;
     // bit per buffer: 1 position, 2 scale, 4 centre and texture, 8 colour and opacity
     let dirty = 0;
@@ -228,21 +259,43 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
       const m = s.material;
       if (!s.visible || m.opacity <= 0.002) continue;
       const i3 = n * 3, i2 = n * 2, i4 = n * 4;
-      if (put(P, i3, s.position.x) | put(P, i3 + 1, s.position.y) | put(P, i3 + 2, s.position.z)) dirty |= 1;
-      if (put(S, i2, s.scale.x) | put(S, i2 + 1, s.scale.y)) dirty |= 2;
-      if (put(M, i3, s.center.x) | put(M, i3 + 1, s.center.y) | put(M, i3 + 2, s.texture)) dirty |= 4;
-      if (put(C, i4, m.color.r) | put(C, i4 + 1, m.color.g) | put(C, i4 + 2, m.color.b) | put(C, i4 + 3, m.opacity)) dirty |= 8;
+      let d = 0;
+      if (put(P, i3, s.position.x) | put(P, i3 + 1, s.position.y) | put(P, i3 + 2, s.position.z)) d = 1;
+      if (put(S, i2, s.scale.x) | put(S, i2 + 1, s.scale.y)) d |= 2;
+      if (put(M, i3, s.center.x) | put(M, i3 + 1, s.center.y) | put(M, i3 + 2, s.texture)) d |= 4;
+      if (put(C, i4, m.color.r) | put(C, i4 + 1, m.color.g) | put(C, i4 + 2, m.color.b) | put(C, i4 + 3, m.opacity)) d |= 8;
+      if (d) {
+        // sprites are visited in order: the first change of a buffer is its low end, the latest its high end
+        for (let b = 0; b < 4; b++) {
+          if (!(d & (1 << b))) continue;
+          if (!(dirty & (1 << b))) lo[b] = n;
+          hi[b] = n;
+        }
+        dirty |= d;
+      }
       n++;
     }
     // sprites past the last upload: their values may have been written then hidden again, so upload all buffers
-    if (n > this.drawnN) dirty = 15;
+    const all = n > this.drawnN;
     this.geometry.instanceCount = n;
     this.drawnN = n;
-    if (!n || !dirty) return;
+    if (!n || (!dirty && !all)) return;
     for (let i = 0; i < 4; i++) {
-      if (!(dirty & (1 << i))) continue;
+      if (!all && !(dirty & (1 << i))) continue;
       const a = this.attrs[i], r = this.ranges[i];
-      r.count = n * a.itemSize;
+      if (this.shared) {
+        a.updateRanges.length = 0;
+        a.needsUpdate = true;
+        continue;
+      }
+      let from = all ? 0 : lo[i], to = all ? n - 1 : hi[i];
+      // three clears the ranges when it uploads: one still there was not uploaded (the batch was not drawn), so it is kept
+      if (a.updateRanges.length) {
+        from = Math.min(from, r.start / a.itemSize);
+        to = Math.max(to, (r.start + r.count) / a.itemSize - 1);
+      }
+      r.start = from * a.itemSize;
+      r.count = (to - from + 1) * a.itemSize;
       a.updateRanges.length = 0;
       a.updateRanges.push(r);
       a.needsUpdate = true;

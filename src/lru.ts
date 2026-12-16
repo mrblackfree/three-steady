@@ -10,13 +10,18 @@
  * entry just used is moved to the end and the oldest entries past `capacity` are dropped.
  */
 
+/** Entries not done that one call passes over before it stops looking. */
+const MAX_BUSY = 32;
+
 /**
  * Marks `key` as just used and drops the oldest entries past `capacity`.
  *
  * The entry is moved to the end of the map, so do not call it for entries of the map while looping over that same map:
  * the loop would meet the moved entry again, forever. Loop over a copy (`[...map.keys()]`) instead.
  *
- * @param isDone  only entries for which this returns true are dropped (for example: skip models still loading).
+ * @param isDone  only entries for which this returns true are dropped (for example: skip models still loading). A call
+ *                passes at most 32 entries that are not done (so it never walks a whole map of loading models), and moves
+ *                those it passed to the end, just before `key`: the next call starts with the entries behind them.
  * @param onDrop  called for each dropped entry, to release what you made from it.
  * @returns the entries dropped.
  */
@@ -28,12 +33,33 @@ export function touchRecent<K, V>(map: Map<K, V>, key: K, capacity: number, isDo
   map.set(key, value as V);
   let dropped = 0;
   if (map.size <= capacity) return 0;
+  let busy: K[] | null = null;
   for (const [k, v] of map) {
     if (map.size <= capacity) break;
-    if (k === key || (isDone && !isDone(v))) continue;
+    if (k === key) continue;
+    if (isDone && !isDone(v)) {
+      (busy ??= []).push(k);
+      if (busy.length >= MAX_BUSY) break;
+      continue;
+    }
     map.delete(k);
     dropped++;
     onDrop?.(k, v);
+  }
+  // loading entries passed over go behind the others (a load is a use), so they do not hold the next call up
+  // (only what is still there, as it is now: onDrop may have changed the map)
+  if (busy) {
+    for (const k of busy) {
+      if (!map.has(k)) continue;
+      const v = map.get(k) as V;
+      map.delete(k);
+      map.set(k, v);
+    }
+    if (map.has(key)) {
+      const v = map.get(key) as V;
+      map.delete(key);
+      map.set(key, v);
+    }
   }
   return dropped;
 }

@@ -39,8 +39,9 @@ import { listenerOnAll, ownListeners, recordDisposeListeners, TEXTURE_SLOTS } fr
  * Hidden materials and objects are shown again right after the frame. The budget looks at objects the way three is
  * about to draw them: world matrices of this frame, LOD levels picked for this camera, an array material through its
  * geometry's groups. A material that had its turn and still did not get its program (three did not draw it after all)
- * waits behind the others from then on, and after three such turns it is let be, so it can never hold them up. With an
- * `ArrayCamera` or in WebXR every object on the camera's layers counts as in view.
+ * waits behind the others from then on, and after three such turns it is let be, so it can never hold them up. An
+ * `ArrayCamera` is culled as three culls it (r187+: each of its cameras). In WebXR every object on the camera's layers
+ * counts as in view, since three sets the XR cameras up during the render.
  *
  * Call `before()` and `after()` around every render, also while the budget is not running: that is how it learns which
  * geometries the renderer has uploaded (three tells this only to the geometry, by the dispose listener it adds). A
@@ -107,6 +108,7 @@ type Item = THREE.Object3D & {
   isSkinnedMesh?: boolean;
   isInstancedMesh?: boolean;
   isBatchedMesh?: boolean;
+  instanceMatrix?: unknown;
   instanceColor?: unknown;
   morphTexture?: unknown;
   _colorsTexture?: unknown;
@@ -138,12 +140,15 @@ type Mat = THREE.Material & {
 const drawable = (x: Item) => !!(x.isMesh || x.isPoints || x.isLine || x.isSprite);
 
 /** Whether three would draw `o` with this frustum: the same test three runs before drawing. */
-function inView(o: Item, f: THREE.Frustum): boolean {
+function inView(o: Item, f: THREE.Frustum | THREE.FrustumArray): boolean {
   if (!o.frustumCulled) return true;
   // three r160–r18x test in the renderer; newer ones ask the object
-  if (typeof o.intersectsFrustum === 'function') return o.intersectsFrustum(f);
+  if (typeof o.intersectsFrustum === 'function') return o.intersectsFrustum(f as THREE.Frustum);
   return o.isSprite ? f.intersectsSprite(o as unknown as THREE.Sprite) : f.intersectsObject(o);
 }
+
+/** three r187+ culls for an ArrayCamera with each of its cameras' frustums. */
+const ARRAY_FRUSTUMS = parseInt(THREE.REVISION, 10) >= 187 && typeof (THREE as { FrustumArray?: unknown }).FrustumArray === 'function';
 
 /**
  * The parts of a program three picks by the object it draws (skinning, instancing, batching, morphing, vertex alpha and
@@ -204,6 +209,7 @@ const usesEnvironment = (m: Mat) => !!(m.isMeshStandardMaterial || m.isMeshLambe
 const passes = (m: THREE.Material) => (m.transparent && m.side === THREE.DoubleSide && !m.forceSinglePass ? 2 : 1);
 
 const byteLength = (a: unknown) => {
+  if (!a) return 0;
   const x = a as { isInterleavedBufferAttribute?: boolean; data?: { array?: ArrayBufferView }; array?: ArrayBufferView };
   return (x.isInterleavedBufferAttribute ? x.data?.array : x.array)?.byteLength ?? 0;
 };
@@ -245,9 +251,12 @@ const geometryHandlers = new WeakMap<THREE.WebGLRenderer, { info: object; fn: ((
  */
 class View {
   readonly frustum = new THREE.Frustum();
+  /** three r187+ culls for an ArrayCamera with all its cameras' frustums (before, with the ArrayCamera's own). */
+  private readonly frustums = ARRAY_FRUSTUMS ? new THREE.FrustumArray() : null;
+  private cull: THREE.Frustum | THREE.FrustumArray = this.frustum;
   private readonly viewProjection = new THREE.Matrix4();
   camera: THREE.Camera | null = null;
-  /** ArrayCamera or WebXR: every object on the camera's layers counts as in view (three culls per sub-camera). */
+  /** WebXR: every object on the camera's layers counts as in view (three culls with the XR cameras it sets up in the render). */
   loose = false;
   /** The scene updates world matrices in render(): candidates are brought up to date before they are tested. */
   matrices = false;
@@ -271,15 +280,23 @@ class View {
     const sc = scene as THREE.Scene;
     this.override = sc.isScene ? sc.overrideMaterial : null;
     const xr = renderer.xr as { enabled?: boolean; isPresenting?: boolean } | undefined;
-    this.loose = (camera as THREE.ArrayCamera).isArrayCamera === true || (xr?.enabled === true && xr.isPresenting === true);
+    this.loose = xr?.enabled === true && xr.isPresenting === true;
     if (this.loose) {
-      if (!(camera as THREE.ArrayCamera).isArrayCamera) this.layers = (renderer.xr as { getCamera?: () => THREE.Camera }).getCamera?.()?.layers ?? camera.layers;
+      this.layers = (renderer.xr as { getCamera?: () => THREE.Camera }).getCamera?.()?.layers ?? camera.layers;
       return;
     }
     // as render() does: a camera without a parent is updated there, one with a parent by the scene's update
     if (camera.parent === null) {
       if (camera.matrixWorldAutoUpdate === true) camera.updateMatrixWorld();
     } else if (this.matrices) this.updateWorld(camera);
+    if ((camera as THREE.ArrayCamera).isArrayCamera && this.frustums) {
+      // its cameras that hang under it (or anywhere in the scene) move with it in the scene's update
+      if (camera.parent !== null && this.matrices) for (const c of (camera as THREE.ArrayCamera).cameras) if (c.parent !== null) this.updateWorld(c);
+      this.frustums.setFromArrayCamera(camera as THREE.ArrayCamera);
+      this.cull = this.frustums;
+      return;
+    }
+    this.cull = this.frustum;
     this.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     this.frustum.setFromProjectionMatrix(this.viewProjection, THREE.WebGLCoordinateSystem, (camera as { reversedDepth?: boolean }).reversedDepth === true);
   }
@@ -304,7 +321,7 @@ class View {
   visible(o: Item): boolean {
     if (this.loose) return true;
     if (this.matrices && o.frustumCulled) this.updateWorld(o);
-    return inView(o, this.frustum);
+    return inView(o, this.cull);
   }
 
   /** Lets go of the frame's objects (nothing of a scene is held between frames). */
@@ -355,6 +372,8 @@ function eachMaterial(o: Item, fn: (o: Item, m: THREE.Material | undefined) => v
 /** Per scene: its light counts in its last frame of this run, and the light change now waiting (lit programs older than it are out of date). */
 interface SceneState {
   run: number;
+  /** three's light-state version for this scene, learned from what it drew (-1 not known yet). */
+  version: number;
   lights: Int32Array;
   newest: number;
   staleBelow: number;
@@ -373,6 +392,79 @@ interface Known {
   keys: number[];
 }
 
+/**
+ * What the budget knows about one renderer's GPU state (a renderer, and again after a lost context is restored: three
+ * then starts over with new properties). Kept apart so that a budget shared by two renderers does not take one's
+ * programs and uploads for the other's.
+ */
+interface Ctx {
+  run: number;
+  /** Turns a material had in view without getting the program it needed: it waits behind the others. New each run. */
+  tries: WeakMap<THREE.Material, number>;
+  known: WeakMap<THREE.Material, Known>;
+  /** The version of a material compiled but never drawn (three records none until it draws it) when the budget first saw it. */
+  compiledAt: WeakMap<THREE.Material, number>;
+  scenes: WeakMap<THREE.Object3D, SceneState>;
+  /** The light change a material already had its turn for (a material drawn in two scenes is not stale over and over). */
+  lightsTurn: WeakMap<THREE.Material, number>;
+  /** Per material, the textures let through that three did not upload for it (a slot its program does not sample). */
+  unsampled: WeakMap<THREE.Material, WeakMap<THREE.Texture, number>>;
+  /** Textures `initTexture` did not upload (an image three cannot read yet), at their version then: not counted until they change. */
+  refused: WeakMap<THREE.Texture, number>;
+  /**
+   * Geometries (and InstancedMeshes, for their instance buffers) let through that three did not upload (an object it
+   * did not draw after all): not counted again. In WebXR, where the budget cannot tell what three culls, only for the
+   * rest of the run (`looseUndrawn`, new each run).
+   */
+  undrawn: WeakSet<object>;
+  looseUndrawn: WeakSet<object>;
+  /** three's dispose listener on the InstancedMeshes this context uploads, once learned. */
+  instanceHandler: unknown;
+  /** Instance buffers known to be on the GPU in this context (a colour buffer added later is new). */
+  instanceAttrs: WeakSet<object>;
+}
+const newCtx = (): Ctx => ({
+  run: -1,
+  tries: new WeakMap(),
+  known: new WeakMap(),
+  compiledAt: new WeakMap(),
+  scenes: new WeakMap(),
+  lightsTurn: new WeakMap(),
+  unsampled: new WeakMap(),
+  refused: new WeakMap(),
+  undrawn: new WeakSet(),
+  looseUndrawn: new WeakSet(),
+  instanceHandler: null,
+  instanceAttrs: new WeakSet(),
+});
+
+/** three's light-state versions (one counter for all scenes and renderers) → the light setup they were made for. */
+const lightsOfVersion = new Map<number, number>();
+/** Light setups (the counts three's lit programs depend on) → small ids, exact (a hash of them collided). */
+const lightSetups = new Map<string, number>();
+function lightsId(counts: Int32Array): number {
+  const k = counts.join(',');
+  let id = lightSetups.get(k);
+  if (id === undefined) {
+    if (lightSetups.size >= 65535) {
+      lightSetups.clear();
+      lightsOfVersion.clear();
+    }
+    lightSetups.set(k, (id = lightSetups.size + 1));
+  }
+  return id;
+}
+
+/** Learned dispose handlers of renderers (and of their earlier contexts): a listener of another's says nothing of this one. */
+const knownHandlers = new WeakSet<object>();
+/** Whether `o` has a dispose listener that is not this library's nor a known handler of a renderer. */
+function hasForeignListener(o: object): boolean {
+  const ls = (o as { _listeners?: { dispose?: unknown[] } })._listeners?.dispose;
+  if (ls) for (const fn of ls) if (!ownListeners.has(fn as object) && !knownHandlers.has(fn as object)) return true;
+  return false;
+}
+const instanceBytes = (o: Item) => byteLength(o.instanceMatrix) + byteLength(o.instanceColor);
+const isInstanced = (o: object) => (o as Item).isInstancedMesh === true;
 /** Turns a material may have without getting its program; then it is let be (three draws it when it draws it). */
 const MAX_TRIES = 3;
 /** A scene not drawn for this long (ms) no longer keeps a stopping budget running. */
@@ -385,11 +477,12 @@ export class CompileBudget {
   private run = 0;
   private changes = 0;
   /** The scenes drawn in this run, with what each had waiting at its last render. */
-  private readonly runScenes = new Map<THREE.Object3D, SceneState>();
+  /** Per scene and renderer, drawn in this run (a scene drawn by two renderers waits for both). */
+  private readonly runScenes = new Set<SceneState>();
   private last = 0;
   /** A frame is under way: its renders share one allowance. It ends with its task, or when a scene it drew is drawn again. */
   private frameOpen = false;
-  private readonly frameScenes: THREE.Object3D[] = [];
+  private readonly frameScenes: SceneState[] = [];
   private readonly frameEnded = () => {
     this.frameOpen = false;
     this.frameDone();
@@ -402,23 +495,13 @@ export class CompileBudget {
   private readonly uploadBytes: number;
   private readonly view = new View();
   private props: Props | null = null;
-  /** Turns a material had in view without getting the program it needed: it waits behind the others. Cleared when the budget ends. */
-  private tries = new WeakMap<THREE.Material, number>();
-  private readonly known = new WeakMap<THREE.Material, Known>();
-  /** The version of a material compiled but never drawn (three records none until it draws it) when the budget first saw it. */
-  private readonly compiledAt = new WeakMap<THREE.Material, number>();
-  private readonly scenes = new WeakMap<THREE.Object3D, SceneState>();
-  /** The light change a material already had its turn for (a material drawn in two scenes is not stale over and over). */
-  private readonly lightsTurn = new WeakMap<THREE.Material, number>();
+  /** Per renderer (and per context of it): what the budget knows of its programs and uploads. */
+  private readonly ctxs = new WeakMap<object, Ctx>();
+  /** The current render's. */
+  private c: Ctx = newCtx();
   /** Small ids for environments (part of an entry). */
   private readonly envIds = new WeakMap<object, number>();
   private nextEnv = 0;
-  /** Per material, the textures let through that three did not upload for it (a slot its program does not sample), while neither changed. */
-  private readonly unsampled = new WeakMap<THREE.Material, WeakMap<THREE.Texture, number>>();
-  /** Textures `initTexture` did not upload (an image three cannot read yet), at their version then: not counted until they change. */
-  private readonly refused = new WeakMap<THREE.Texture, number>();
-  /** Geometries let through that three did not upload (an object it did not draw after all): not counted again. */
-  private readonly undrawn = new WeakSet<THREE.BufferGeometry>();
   /** The current renderer's geometry-dispose handler, and the listening that learns it. */
   private geometryHandler: ((e: unknown) => void) | null = null;
   private learning: { renderer: THREE.WebGLRenderer; added: [object, unknown][]; stop: () => void; before: number } | null = null;
@@ -465,6 +548,19 @@ export class CompileBudget {
   private readonly geometryOk = new Map<THREE.BufferGeometry, boolean>();
   private readonly geometryObj: number[] = [];
   private readonly geometryLet: THREE.BufferGeometry[] = [];
+  /** InstancedMeshes whose instance buffers go to the GPU this frame (those not hidden after all, for settle()). */
+  private readonly instanceObj: number[] = [];
+  private readonly instancesLet: Item[] = [];
+  /** Learning this context's InstancedMesh dispose handler during the render (only while one is let through). */
+  private instLearning: { c: Ctx; added: [object, unknown][]; stop: () => void } | null = null;
+  private expectInstances = false;
+  /** Whether this render's view was loose (WebXR), and three's render count at its start (renders inside it count too). */
+  private loose = false;
+  private renders = 0;
+  /** Lit materials drawn this frame, read after it for the scene's light-state version; and the frame's lights hash. */
+  private readonly litSamples: THREE.Material[] = [];
+  private sampleHash = 0;
+  private sampleScene: SceneState | null = null;
   private readonly textureOk = new Map<THREE.Texture, boolean>();
   private readonly texturesLooked = new Set<THREE.Material>();
   private readonly pending: THREE.Texture[] = [];
@@ -554,9 +650,13 @@ export class CompileBudget {
     this.listen(renderer);
     if (!this.on) return;
     const t = performance.now();
+    const props = (this.props = renderer.properties as unknown as Props);
+    const c = (this.c = this.ctxOf(props));
+    let st = c.scenes.get(scene);
+    if (!st) c.scenes.set(scene, (st = { run: 0, version: -1, lights: new Int32Array(12), newest: -1, staleBelow: -1, change: 0, waiting: 0, at: 0 }));
     // the renders of one frame (the world, then a HUD or a minimap) share its allowance: a frame ends with its task, or
-    // when a scene it drew is drawn again
-    if (!this.frameOpen || this.frameScenes.includes(scene)) {
+    // when a scene it drew is drawn again (by the same renderer)
+    if (!this.frameOpen || this.frameScenes.includes(st)) {
       if (this.frameOpen) this.frameDone();
       if (!this.on) return;
       const slow = this.last > 0 && t - this.last > this.slowFrameMs;
@@ -568,11 +668,8 @@ export class CompileBudget {
       this.bytes = this.uploadBytes;
       this.uploaded = false;
     }
-    this.frameScenes.push(scene);
+    this.frameScenes.push(st);
     this.renderer = renderer;
-    const props = (this.props = renderer.properties as unknown as Props);
-    let st = this.scenes.get(scene);
-    if (!st) this.scenes.set(scene, (st = { run: 0, lights: new Int32Array(12), newest: -1, staleBelow: -1, change: 0, waiting: 0, at: 0 }));
     let waiting = 0;
     try {
       this.view.set(renderer, scene, camera);
@@ -582,32 +679,46 @@ export class CompileBudget {
       const sc = scene as THREE.Scene;
       this.fog = sc.isScene ? fogKind(sc.fog) : 0;
       this.envId = this.idOf(sc.isScene ? sc.environment : null);
-      let h = 0;
-      for (let j = 0; j < 12; j++) h = (h * 31 + this.lights[j]) >>> 0;
-      this.lightsHash = (h % 63) + 1;
+      this.loose = this.view.loose;
+      this.renders = (renderer.info as { render?: { frame?: number } }).render?.frame ?? 0;
+      this.lightsHash = lightsId(this.lights);
       this.lightsChanged(props, st);
       this.limit = this.uploadBytes < Infinity;
 
       // 1. geometries going to the GPU for the first time (three uploads them before it looks at the material)
+      //    and an InstancedMesh's own buffers (matrices, colours), which go with its geometry or on their own
       if (this.limit) {
         for (let i = 0; i < this.objs.length; i++) {
-          const g = this.objs[i].geometry;
-          if (!g || this.undrawn.has(g) || this.isUploaded(g) || !this.inView(i)) continue;
-          let ok = this.geometryOk.get(g);
-          if (ok === undefined) {
-            const n = geometryBytes(g);
-            ok = !this.uploaded || n <= this.bytes;
-            if (ok) {
+          const o = this.objs[i], g = o.geometry;
+          const gNew = !!g && !this.isUploaded(g) && !this.undrawn(g);
+          const iBytes = o.isInstancedMesh === true ? this.instanceBytesNow(o) : 0;
+          if ((!gNew && iBytes === 0) || !this.inView(i)) continue;
+          const ok = gNew ? this.geometryOk.get(g!) : true;
+          // its geometry waits (alone over the limit)
+          let go = ok !== false;
+          const pay = gNew && ok === undefined;
+          if (go) {
+            const n = iBytes + (pay ? geometryBytes(g!) : 0);
+            // (a geometry already let through this frame costs nothing more, even past a first upload over the limit)
+            go = n === 0 || !this.uploaded || n <= this.bytes;
+            if (go) {
               this.bytes -= n;
               this.uploaded = true;
             }
-            this.geometryOk.set(g, ok);
+            // a geometry over the limit waits for all its objects; one held back by its instance buffers, for this object only
+            if (pay && (go || iBytes === 0)) this.geometryOk.set(g!, go);
           }
-          if (ok) {
-            this.geometryObj.push(i);
-            this.geometryLet.push(g);
+          if (go) {
+            if (gNew) {
+              this.geometryObj.push(i);
+              this.geometryLet.push(g!);
+            }
+            if (iBytes) {
+              this.instanceObj.push(i);
+              this.expectInstances = true;
+            }
           } else {
-            this.hideObject(this.objs[i]);
+            this.hideObject(o);
             this.vis[i] = 2;
             waiting++;
           }
@@ -641,7 +752,7 @@ export class CompileBudget {
       for (const [m, view] of this.fresh) {
         // out of view: three will not draw it, so it is left as it is
         if (!view) continue;
-        const tries = this.tries.get(m) ?? 0;
+        const tries = this.c.tries.get(m) ?? 0;
         // tried often enough without getting its program: three does not draw it after all, so it holds nothing up
         if (tries >= MAX_TRIES) continue;
         if (tries > 0) this.later.push(m);
@@ -697,6 +808,9 @@ export class CompileBudget {
         this.drawnKey.push(this.grantKey[j]);
       }
       for (let j = 0; j < this.geometryObj.length; j++) if (!this.hiddenSet.has(this.objs[this.geometryObj[j]])) this.letThrough.push(this.geometryLet[j]);
+      for (const i of this.instanceObj) if (!this.hiddenSet.has(this.objs[i])) this.instancesLet.push(this.objs[i]);
+      if (!this.instancesLet.length) this.expectInstances = false;
+      this.sampleLights(st);
     } catch {
       this.restore();
       this.granted.length = 0;
@@ -705,13 +819,24 @@ export class CompileBudget {
       this.allowed.length = 0;
       this.allowedMat.length = 0;
       this.letThrough.length = 0;
+      this.instancesLet.length = 0;
+      this.litSamples.length = 0;
+      this.expectInstances = false;
       waiting = 0;
     }
     this.clearFrame();
     this.view.release();
     st.waiting = waiting;
     st.at = t;
-    this.runScenes.set(scene, st);
+    this.runScenes.add(st);
+    // three puts its handler on an InstancedMesh it uploads: learn this context's from the ones let through
+    if (this.expectInstances && !c.instanceHandler && !this.instLearning) {
+      // only the meshes let through (a render inside this one, by another renderer, puts that one's handler on others)
+      const added: [object, unknown][] = [];
+      const lets = new Set<object>(this.instancesLet);
+      this.instLearning = { c, added, stop: recordDisposeListeners(THREE.InstancedMesh.prototype, added, (o) => lets.has(o)) };
+    }
+    this.expectInstances = false;
   }
 
   /**
@@ -723,15 +848,11 @@ export class CompileBudget {
     if (!this.on) return;
     const now = performance.now();
     // the frame's own scenes are current, however long it took (a first frame on a phone can take seconds)
-    for (const s of this.frameScenes) {
-      const st = this.runScenes.get(s);
-      if (st) st.at = now;
-    }
+    for (const st of this.frameScenes) st.at = now;
     if (this.anyWaiting(now) || !this.ending) return;
     this.on = false;
     this.ending = false;
     this.last = 0;
-    this.tries = new WeakMap();
     this.runScenes.clear();
     this.frameScenes.length = 0;
     this.renderer = null;
@@ -739,8 +860,8 @@ export class CompileBudget {
 
   private anyWaiting(now: number): boolean {
     let any = false;
-    for (const [scene, st] of this.runScenes) {
-      if (now - st.at > SCENE_GONE_MS) this.runScenes.delete(scene);
+    for (const st of this.runScenes) {
+      if (now - st.at > SCENE_GONE_MS) this.runScenes.delete(st);
       else if (st.waiting) any = true;
     }
     return any;
@@ -767,21 +888,79 @@ export class CompileBudget {
     const x = m as Mat;
     const fog = x.fog === true ? this.fog : 0;
     const env = usesEnvironment(x) ? this.envId : 0;
-    return ((key * 4 + fog) * 64 + env) * 64 + (lit(x) ? this.lightsHash : 0);
+    return ((key * 4 + fog) * 4096 + env) * 65536 + (lit(x) ? this.lightsHash : 0);
   }
 
-  /** The entry of the program three drew `m` with last (lights taken as this scene's: a light change makes it stale first). */
+  /**
+   * The entry of the program three drew `m` with last. Its lights: the setup of the light state it was made for, when
+   * the budget has seen that state drawn (in any scene); otherwise this scene's when it is this scene's state or the
+   * budget has not learned this scene's yet (a light change in it makes the program stale first); otherwise unknown (0,
+   * matching no entry): made under other lights, it may need a program for this scene's, so it gets a turn.
+   */
   private entryOf(m: THREE.Material, p: Kept): number {
     const x = m as Mat;
     const fog = x.fog === true ? fogKind(p.fog) : 0;
     const env = usesEnvironment(x) ? this.idOf(p.environment) : 0;
-    return ((programKey(p) * 4 + fog) * 64 + env) * 64 + (lit(x) ? this.lightsHash : 0);
+    let h = 0;
+    if (lit(x)) {
+      const v = p.lightsStateVersion, st = this.st!;
+      const seen = v === undefined ? undefined : lightsOfVersion.get(v);
+      if (seen !== undefined) h = seen;
+      else if (v === undefined || st.version < 0 || v === st.version) h = this.lightsHash;
+    }
+    return ((programKey(p) * 4 + fog) * 4096 + env) * 65536 + h;
+  }
+
+  /**
+   * A few lit materials this frame draws (shown, an object in view), among its first pairs: after the frame, their
+   * light state is this scene's. Not in WebXR, where the budget cannot tell what three draws.
+   */
+  private sampleLights(st: SceneState) {
+    this.litSamples.length = 0;
+    this.sampleHash = this.lightsHash;
+    this.sampleScene = this.loose ? null : st;
+    if (this.loose) return;
+    let more = 8;
+    const end = Math.min(this.pairObj.length, 256);
+    for (let k = 0; k < end && this.litSamples.length < 8; k++) {
+      const i = this.pairObj[k], m = this.pairMat[k];
+      if (!m.visible || this.vis[i] === 2 || this.hiddenSet.has(this.objs[i]) || !lit(m as Mat) || this.litSamples.includes(m)) continue;
+      // (testing objects not tested yet, a few)
+      if (this.vis[i] === -1 && more-- <= 0) continue;
+      if (this.inView(i)) this.litSamples.push(m);
+    }
+  }
+
+  /**
+   * After the frame: the light state most of the sampled materials were drawn with is the scene's. Not when three
+   * rendered more than once since before() (a portal, a reflection: its scene may have drawn them last).
+   */
+  private learnLights(props: Props) {
+    const n = this.litSamples.length, st = this.sampleScene;
+    if (!n || !st) return;
+    const frame = (this.renderer?.info as { render?: { frame?: number } } | undefined)?.render?.frame;
+    if (frame !== undefined && frame - this.renders > 1) return;
+    let best = -1, bestN = 0;
+    for (let a = 0; a < n; a++) {
+      const v = props.get(this.litSamples[a]).lightsStateVersion;
+      if (typeof v !== 'number' || v === best) continue;
+      let c = 0;
+      for (let b = 0; b < n; b++) if (props.get(this.litSamples[b]).lightsStateVersion === v) c++;
+      if (c > bestN) {
+        best = v;
+        bestN = c;
+      }
+    }
+    if (bestN * 2 <= n) return;
+    st.version = best;
+    if (lightsOfVersion.size >= 1024) lightsOfVersion.clear();
+    lightsOfVersion.set(best, this.sampleHash);
   }
 
   private idOf(e: unknown): number {
     if (!e || typeof e !== 'object') return 0;
     let id = this.envIds.get(e);
-    if (id === undefined) this.envIds.set(e, (id = (this.nextEnv++ % 63) + 1));
+    if (id === undefined) this.envIds.set(e, (id = (this.nextEnv++ % 4095) + 1));
     return id;
   }
 
@@ -863,7 +1042,7 @@ export class CompileBudget {
       }
       // three may upload nothing (an image it cannot read yet): such a texture holds nothing up until it changes
       if (this.props!.get(t).__webglInit === undefined) {
-        this.refused.set(t, t.version);
+        this.c.refused.set(t, t.version);
         continue;
       }
       this.textureOk.set(t, true);
@@ -891,12 +1070,12 @@ export class CompileBudget {
     if (!p.currentProgram) return true;
     if (p.__version === undefined) {
       // compiled (renderer.compile) but never drawn: three records the version only when it draws
-      const at = this.compiledAt.get(m);
-      if (at === undefined) this.compiledAt.set(m, m.version);
+      const at = this.c.compiledAt.get(m);
+      if (at === undefined) this.c.compiledAt.set(m, m.version);
       else if (at !== m.version) return true;
     } else if (p.__version !== m.version) return true;
     const st = this.st!;
-    return !!p.needsLights && st.change > 0 && (p.lightsStateVersion ?? -1) < st.staleBelow && this.lightsTurn.get(m) !== st.change;
+    return !!p.needsLights && st.change > 0 && (p.lightsStateVersion ?? -1) < st.staleBelow && this.c.lightsTurn.get(m) !== st.change;
   }
 
   /**
@@ -921,8 +1100,8 @@ export class CompileBudget {
   /** The programs three has for `m`, forgotten when the material changed (a two-pass material changes every draw: kept). */
   private knownOf(m: THREE.Material): Known {
     const v = passes(m) === 2 ? -1 : m.version;
-    let k = this.known.get(m);
-    if (!k) this.known.set(m, (k = { v, keys: [] }));
+    let k = this.c.known.get(m);
+    if (!k) this.c.known.set(m, (k = { v, keys: [] }));
     else if (k.v !== v) {
       k.v = v;
       k.keys.length = 0;
@@ -966,10 +1145,45 @@ export class CompileBudget {
   private isUploaded(g: THREE.BufferGeometry): boolean {
     const h = this.geometryHandler;
     if (h) return g.hasEventListener('dispose', h);
-    // not learned yet: a geometry with no dispose listener (but this library's) was surely never uploaded; any other may have been
-    const ls = (g as unknown as { _listeners?: { dispose?: unknown[] } })._listeners?.dispose;
-    if (ls) for (const fn of ls) if (!ownListeners.has(fn as object)) return true;
-    return false;
+    // not learned yet: a geometry with no dispose listener (but this library's, or another renderer's handler) was surely
+    // never uploaded here; any other may have been
+    return hasForeignListener(g);
+  }
+
+  /** Whether a geometry or InstancedMesh let through earlier and not drawn is still not counted. */
+  private undrawn(x: object): boolean {
+    return this.c.undrawn.has(x) || this.c.looseUndrawn.has(x);
+  }
+
+  /** Whether this context has an InstancedMesh's instance buffers on the GPU (three then listens for the mesh's dispose). */
+  private instancesUploaded(o: Item): boolean {
+    const h = this.c.instanceHandler;
+    if (h) return o.hasEventListener('dispose', h as never);
+    return hasForeignListener(o);
+  }
+
+  /** Bytes of an InstancedMesh's instance buffers going to the GPU for the first time (with a colour buffer added later). */
+  private instanceBytesNow(o: Item): number {
+    if (!this.instancesUploaded(o)) return this.undrawn(o) ? 0 : instanceBytes(o);
+    const known = this.c.instanceAttrs, matrix = o.instanceMatrix as object, color = o.instanceColor as object | null | undefined;
+    if (!known.has(matrix)) {
+      // first seen on the GPU: what it has is there
+      known.add(matrix);
+      if (color) known.add(color);
+      return 0;
+    }
+    return color && !known.has(color) ? byteLength(color) : 0;
+  }
+
+  /** The dispose handler three put on every InstancedMesh it uploaded in the render is this context's. */
+  private learnInstances() {
+    const l = this.instLearning!;
+    this.instLearning = null;
+    l.stop();
+    const fn = listenerOnAll(l.added, isInstanced);
+    if (!fn || l.c.instanceHandler) return;
+    l.c.instanceHandler = fn;
+    knownHandlers.add(fn);
   }
 
   /** Textures of `m` going to the GPU for the first time and not decided yet this frame (in `pending`): their bytes; -1 when one was refused. */
@@ -999,11 +1213,11 @@ export class CompileBudget {
     const x = t as THREE.Texture;
     const ok = this.textureOk.get(x);
     if (ok === false) this.pendingRefused = true;
-    if (ok !== undefined || this.refused.get(x) === x.version) return;
+    if (ok !== undefined || this.c.refused.get(x) === x.version) return;
     // let through for this material before and still not uploaded: none of its programs samples it, as long as the
     // material has no change three has not drawn yet (a change that makes it sampled bumps the version; three bumps
     // it on its own too, twice per draw of a transparent double-sided material, but then draws it at once)
-    const m = this.pendingMat!, u = this.unsampled.get(m)?.get(x);
+    const m = this.pendingMat!, u = this.c.unsampled.get(m)?.get(x);
     if (u === x.version && this.props!.get(m).__version === m.version) return;
     const b = firstUploadBytes(this.props!, x);
     if (b > 0 && !this.pending.includes(x)) {
@@ -1038,6 +1252,19 @@ export class CompileBudget {
     this.hiddenMasks.push(mask);
   }
 
+  /** The renderer's state the budget keeps (per `renderer.properties`: new for a restored context). */
+  private ctxOf(props: object): Ctx {
+    let c = this.ctxs.get(props);
+    if (!c) this.ctxs.set(props, (c = newCtx()));
+    // turns are counted per run
+    if (c.run !== this.run) {
+      c.run = this.run;
+      c.tries = new WeakMap();
+      c.looseUndrawn = new WeakSet();
+    }
+    return c;
+  }
+
   /** Starts listening for the renderer's geometry-dispose handler, while it is not known yet. */
   private listen(renderer: THREE.WebGLRenderer) {
     let h = geometryHandlers.get(renderer);
@@ -1067,6 +1294,7 @@ export class CompileBudget {
     if (got.size === registered && h && h.info === l.renderer.info) {
       h.fn = fn;
       this.geometryHandler = fn;
+      knownHandlers.add(fn);
     }
   }
 
@@ -1076,13 +1304,14 @@ export class CompileBudget {
     this.nested = 0;
     try {
       if (this.learning) this.learn();
+      if (this.instLearning) this.learnInstances();
       const props = this.props;
       if (props) {
         const change = this.st ? this.st.change : 0;
         for (const m of this.granted) {
-          if (change > 0) this.lightsTurn.set(m, change);
-          if (this.needsProgram(m, props.get(m))) this.tries.set(m, (this.tries.get(m) ?? 0) + 1);
-          else this.tries.delete(m);
+          if (change > 0) this.c.lightsTurn.set(m, change);
+          if (this.needsProgram(m, props.get(m))) this.c.tries.set(m, (this.c.tries.get(m) ?? 0) + 1);
+          else this.c.tries.delete(m);
         }
         for (let j = 0; j < this.drawnMat.length; j++) {
           const known = this.knownOf(this.drawnMat[j]);
@@ -1091,11 +1320,21 @@ export class CompileBudget {
         for (let j = 0; j < this.allowed.length; j++) {
           const t = this.allowed[j], m = this.allowedMat[j];
           if (props.get(t).__webglInit !== undefined) continue;
-          let w = this.unsampled.get(m);
-          if (!w) this.unsampled.set(m, (w = new WeakMap()));
+          let w = this.c.unsampled.get(m);
+          if (!w) this.c.unsampled.set(m, (w = new WeakMap()));
           w.set(t, t.version);
         }
-        for (const g of this.letThrough) if (!this.isUploaded(g)) this.undrawn.add(g);
+        const undrawn = this.loose ? this.c.looseUndrawn : this.c.undrawn;
+        for (const g of this.letThrough) if (!this.isUploaded(g)) undrawn.add(g);
+        for (const o of this.instancesLet) {
+          if (!this.instancesUploaded(o)) {
+            undrawn.add(o);
+            continue;
+          }
+          this.c.instanceAttrs.add(o.instanceMatrix as object);
+          if (o.instanceColor) this.c.instanceAttrs.add(o.instanceColor as object);
+        }
+        this.learnLights(props);
       }
     } finally {
       this.granted.length = 0;
@@ -1104,6 +1343,9 @@ export class CompileBudget {
       this.allowed.length = 0;
       this.allowedMat.length = 0;
       this.letThrough.length = 0;
+      this.instancesLet.length = 0;
+      this.litSamples.length = 0;
+      this.sampleScene = null;
       this.grantedKeys.clear();
       this.restore();
     }
@@ -1153,6 +1395,7 @@ export class CompileBudget {
     this.geometryOk.clear();
     this.geometryObj.length = 0;
     this.geometryLet.length = 0;
+    this.instanceObj.length = 0;
     this.textureOk.clear();
     this.texturesLooked.clear();
     this.pending.length = 0;

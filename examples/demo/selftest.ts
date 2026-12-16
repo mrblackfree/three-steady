@@ -1415,6 +1415,449 @@ await test('CompileBudget: a static parent moved by hand still moves its childre
   return 'the child nobody looked at moved with its parent';
 });
 
+await test('CompileBudget: one budget for two renderers does not take one’s programs for the other’s', async () => {
+  const ra = makeRenderer(), rb = makeRenderer();
+  const cam = camera();
+  const mats = [0, 1, 2, 3].map((i) => {
+    const m = new THREE.MeshLambertMaterial();
+    m.defines = { STEADY_TWO_RENDERERS: i };
+    return m;
+  });
+  const plain = new THREE.Scene(), instanced = new THREE.Scene();
+  for (const s of [plain, instanced]) s.add(new THREE.AmbientLight(0xffffff, 1));
+  mats.forEach((m, i) => {
+    const a = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+    a.position.x = i * 0.3 - 0.45;
+    plain.add(a);
+    const b = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.2, 0.2), m, 1);
+    b.position.x = i * 0.3 - 0.45;
+    instanced.add(b);
+  });
+  const budget = new CompileBudget({ perFrame: 1, slowFrameMs: 1e9 });
+  const draw = (r: THREE.WebGLRenderer, s: THREE.Scene) => {
+    budget.before(r, s, cam);
+    r.render(s, cam);
+    budget.after();
+  };
+  budget.start();
+  // a: the instanced kind of each material; b: the plain kind (8 programs at one a frame)
+  for (let f = 0; f < 10; f++) {
+    draw(ra, instanced);
+    draw(rb, plain);
+    await frame();
+  }
+  assert(programCount(rb) >= 4, `renderer b has ${programCount(rb)} programs after the warm-up, not its 4 plain ones`);
+  // b's first instanced draws: one program a frame, although a has them all
+  const perFrame: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = programCount(rb);
+    draw(rb, instanced);
+    perFrame.push(programCount(rb) - before);
+    await frame();
+  }
+  budget.stop();
+  ra.forceContextLoss();
+  rb.forceContextLoss();
+  assert(Math.max(...perFrame) <= 1, `renderer b compiled ${Math.max(...perFrame)} programs in a frame (perFrame 1): ${perFrame.join(', ')}`);
+  assert(perFrame.reduce((a, b) => a + b, 0) === 4, `${perFrame.reduce((a, b) => a + b, 0)} of 4 instanced programs in b`);
+  return `renderer b, programs per frame: ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: materials drawn under other lights in another scene get turns for this scene’s lights', async () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const mats = [0, 1, 2, 3].map((i) => {
+    const m = new THREE.MeshLambertMaterial();
+    m.defines = { STEADY_OTHER_LIGHTS: i };
+    return m;
+  });
+  // a: no lights; b: one point light, and a material of its own already drawn there
+  const a = new THREE.Scene(), b = new THREE.Scene();
+  const light = new THREE.PointLight(0xffffff, 1);
+  light.position.set(0, 0, 2);
+  b.add(light, new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), new THREE.MeshLambertMaterial()));
+  mats.forEach((m, i) => {
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+    mesh.position.x = i * 0.3 - 0.45;
+    a.add(mesh);
+  });
+  const budget = new CompileBudget({ perFrame: 1, slowFrameMs: 1e9 });
+  const draw = (s: THREE.Scene) => {
+    budget.before(r, s, cam);
+    r.render(s, cam);
+    budget.after();
+  };
+  budget.start();
+  for (let f = 0; f < 6; f++) {
+    draw(a);
+    draw(b);
+    await frame();
+  }
+  // the same materials, now in b too
+  mats.forEach((m, i) => {
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+    mesh.position.set(i * 0.3 - 0.45, 0.3, 0);
+    b.add(mesh);
+  });
+  const perFrame: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = programCount(r);
+    draw(b);
+    perFrame.push(programCount(r) - before);
+    await frame();
+  }
+  budget.stop();
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 1, `a frame compiled ${Math.max(...perFrame)} programs (perFrame 1): ${perFrame.join(', ')}`);
+  assert(perFrame.reduce((x, y) => x + y, 0) === 4, `${perFrame.reduce((x, y) => x + y, 0)} of 4 programs for b’s lights`);
+  return `programs per frame in b: ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: an InstancedMesh’s own buffers count against the upload limit', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const budget = new CompileBudget({ perFrame: 8, uploadBytesPerFrame: 4 * 1024 * 1024 });
+  const scene = new THREE.Scene();
+  const geometry = new THREE.PlaneGeometry(0.01, 0.01);
+  const mat = new THREE.MeshBasicMaterial();
+  // the geometry and program are there already
+  scene.add(new THREE.Mesh(geometry, mat));
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  draw();
+  // three meshes of 50,000 instances: 3.2 MB of matrices each
+  const meshes = [0, 1, 2].map(() => {
+    const m = new THREE.InstancedMesh(geometry, mat, 50000);
+    m.frustumCulled = false;
+    scene.add(m);
+    return m;
+  });
+  const up = () => meshes.filter((m) => (m as unknown as { _listeners?: { dispose?: unknown[] } })._listeners?.dispose?.length).length;
+  budget.start();
+  const perFrame: number[] = [];
+  for (let f = 0; f < 5; f++) {
+    const before = up();
+    draw();
+    perFrame.push(up() - before);
+  }
+  budget.stop();
+  draw();
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 1, `a frame uploaded ${Math.max(...perFrame)} meshes’ instance buffers of 3.2 MB (limit 4 MiB): ${perFrame.join(', ')}`);
+  assert(perFrame.reduce((x, y) => x + y, 0) === 3, `${perFrame.reduce((x, y) => x + y, 0)} of 3 uploaded`);
+  return `instanced meshes uploaded per frame: ${perFrame.join(', ')}`;
+});
+
+const instanceUploads = (m: THREE.Object3D) => (m as unknown as { _listeners?: { dispose?: unknown[] } })._listeners?.dispose?.length ?? 0;
+
+await test('CompileBudget: an InstancedMesh whose new geometry and instance buffers are over the limit together is still drawn', async () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  // a plane's geometry plus 70,000 instance matrices (4.5 MB): over the 4 MiB limit together, the geometry alone within
+  const mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.01, 0.01), new THREE.MeshBasicMaterial(), 70000);
+  mesh.frustumCulled = false;
+  scene.add(mesh);
+  const budget = new CompileBudget({ perFrame: 4, uploadBytesPerFrame: 4 * 1024 * 1024 });
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  budget.start();
+  budget.stop();
+  let frames = 0;
+  while (budget.active && frames < 10) {
+    draw();
+    frames++;
+    await frame();
+  }
+  const drawn = instanceUploads(mesh) > 0;
+  r.forceContextLoss();
+  assert(drawn, `the mesh was never drawn after ${frames} frames (held back for good)`);
+  assert(!budget.active, 'the budget never ended');
+  return `drawn, and the budget ended after ${frames} frame${frames === 1 ? '' : 's'}`;
+});
+
+await test('CompileBudget: instance buffers another renderer uploaded still count for this one', async () => {
+  const ra = makeRenderer(), rb = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const geometry = new THREE.PlaneGeometry(0.01, 0.01);
+  const mat = new THREE.MeshBasicMaterial();
+  scene.add(new THREE.Mesh(geometry, mat));
+  const meshes = [0, 1, 2].map(() => {
+    const m = new THREE.InstancedMesh(geometry, mat, 50000);
+    m.frustumCulled = false;
+    return m;
+  });
+  const budget = new CompileBudget({ perFrame: 8, uploadBytesPerFrame: 4 * 1024 * 1024 });
+  const draw = (r: THREE.WebGLRenderer) => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  // both have the geometry and the program; then a uploads the three meshes (one a frame)
+  draw(ra);
+  draw(rb);
+  scene.add(...meshes);
+  budget.start();
+  for (let f = 0; f < 5; f++) {
+    draw(ra);
+    await frame();
+  }
+  assert(meshes.every((m) => instanceUploads(m) === 1), 'renderer a did not upload all three meshes');
+  const perFrame: number[] = [];
+  for (let f = 0; f < 5; f++) {
+    const before = meshes.filter((m) => instanceUploads(m) === 2).length;
+    draw(rb);
+    perFrame.push(meshes.filter((m) => instanceUploads(m) === 2).length - before);
+    await frame();
+  }
+  budget.stop();
+  ra.forceContextLoss();
+  rb.forceContextLoss();
+  assert(Math.max(...perFrame) <= 1, `renderer b uploaded ${Math.max(...perFrame)} meshes’ instance buffers of 3.2 MB in a frame (limit 4 MiB): ${perFrame.join(', ')}`);
+  assert(perFrame.reduce((x, y) => x + y, 0) === 3, `${perFrame.reduce((x, y) => x + y, 0)} of 3 uploaded on renderer b`);
+  return `renderer b, instanced meshes uploaded per frame: ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: colour buffers added to drawn InstancedMeshes count against the limit', async () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const geometry = new THREE.PlaneGeometry(0.01, 0.01);
+  const mat = new THREE.MeshBasicMaterial();
+  scene.add(new THREE.Mesh(geometry, mat));
+  const meshes = [0, 1, 2].map(() => {
+    const m = new THREE.InstancedMesh(geometry, mat, 50000);
+    m.frustumCulled = false;
+    scene.add(m);
+    return m;
+  });
+  const budget = new CompileBudget({ perFrame: 8, uploadBytesPerFrame: 1024 * 1024 });
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  budget.start();
+  for (let f = 0; f < 5; f++) {
+    draw();
+    await frame();
+  }
+  // the first setColorAt adds a colour buffer of 600 KB to each (a new program for each kind too: that goes first)
+  let uploads = 0;
+  for (const m of meshes) {
+    m.setColorAt(0, new THREE.Color(1, 0, 0));
+    m.instanceColor!.onUploadCallback = () => uploads++;
+  }
+  const perFrame: number[] = [];
+  for (let f = 0; f < 8; f++) {
+    const before = uploads;
+    draw();
+    perFrame.push(uploads - before);
+    await frame();
+  }
+  budget.stop();
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 1, `a frame uploaded ${Math.max(...perFrame)} colour buffers of 600 KB (limit 1 MiB): ${perFrame.join(', ')}`);
+  assert(uploads === 3, `${uploads} of 3 colour buffers uploaded`);
+  return `colour buffers uploaded per frame: ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: a scene drawn by two renderers keeps the budget while one of them still waits', async () => {
+  const ra = makeRenderer(), rb = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  [0, 1, 2, 3].forEach((i) => {
+    const m = new THREE.MeshBasicMaterial();
+    m.defines = { STEADY_SAME_SCENE: i };
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+    mesh.position.x = i * 0.3 - 0.45;
+    scene.add(mesh);
+  });
+  // b has every program already
+  rb.render(scene, cam);
+  const budget = new CompileBudget({ perFrame: 1, slowFrameMs: 1e9 });
+  const draw = (r: THREE.WebGLRenderer) => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  budget.start();
+  budget.stop();
+  const perFrame: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = programCount(ra);
+    draw(ra);
+    draw(rb);
+    perFrame.push(programCount(ra) - before);
+    await frame();
+  }
+  ra.forceContextLoss();
+  rb.forceContextLoss();
+  assert(Math.max(...perFrame) <= 1, `renderer a compiled ${Math.max(...perFrame)} programs in a frame (perFrame 1): ${perFrame.join(', ')}`);
+  assert(perFrame.reduce((x, y) => x + y, 0) === 4, `${perFrame.reduce((x, y) => x + y, 0)} of 4 programs`);
+  return `renderer a, programs per frame: ${perFrame.join(', ')}`;
+});
+
+/** Four lit materials drawn (and their programs made) in scene a, then also put into scene b. */
+async function movedUnderOtherLights(a: THREE.Scene, b: THREE.Scene, warmB: boolean, aBeforeBudget = false) {
+  const r = makeRenderer();
+  const cam = camera();
+  const mats = [0, 1, 2, 3].map((i) => {
+    const m = new THREE.MeshLambertMaterial();
+    m.defines = { STEADY_MOVED: i + (warmB ? 10 : 0) };
+    return m;
+  });
+  mats.forEach((m, i) => {
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+    mesh.position.x = i * 0.3 - 0.45;
+    a.add(mesh);
+  });
+  b.add(new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), warmB ? new THREE.MeshLambertMaterial() : new THREE.MeshBasicMaterial()));
+  const budget = new CompileBudget({ perFrame: 1, slowFrameMs: 1e9 });
+  const draw = (s: THREE.Scene) => {
+    budget.before(r, s, cam);
+    r.render(s, cam);
+    budget.after();
+  };
+  // a drawn before the budget ran: it never learns the light state the programs were made under
+  if (aBeforeBudget) r.render(a, cam);
+  budget.start();
+  // b is drawn too: with an unlit material only, it has no lit program to learn its lights from
+  for (let f = 0; f < 6; f++) {
+    if (!aBeforeBudget) draw(a);
+    draw(b);
+    await frame();
+  }
+  mats.forEach((m, i) => {
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+    mesh.position.set(i * 0.3 - 0.45, 0.3, 0);
+    b.add(mesh);
+  });
+  const perFrame: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = programCount(r);
+    draw(b);
+    perFrame.push(programCount(r) - before);
+    await frame();
+  }
+  budget.stop();
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 1, `a frame compiled ${Math.max(...perFrame)} programs (perFrame 1): ${perFrame.join(', ')}`);
+  assert(perFrame.reduce((x, y) => x + y, 0) === 4, `${perFrame.reduce((x, y) => x + y, 0)} of 4 programs for b’s lights`);
+  return `programs per frame in b: ${perFrame.join(', ')}`;
+}
+
+await test('CompileBudget: materials put into a scene whose lights it has not learned yet still get turns', () => {
+  const b = new THREE.Scene();
+  const light = new THREE.PointLight(0xffffff, 1);
+  light.position.set(0, 0, 2);
+  b.add(light);
+  return movedUnderOtherLights(new THREE.Scene(), b, false);
+});
+
+await test('CompileBudget: materials made under lights the budget never saw get turns in a scene whose lights it knows', () => {
+  const b = new THREE.Scene();
+  const light = new THREE.PointLight(0xffffff, 1);
+  light.position.set(0, 0, 2);
+  b.add(light);
+  return movedUnderOtherLights(new THREE.Scene(), b, true, true);
+});
+
+await test('CompileBudget: light setups are told apart exactly (no lights, and a directional, a spot and a point light)', () => {
+  const b = new THREE.Scene();
+  const point = new THREE.PointLight(0xffffff, 1);
+  point.position.set(0, 0, 2);
+  const spot = new THREE.SpotLight(0xffffff, 1);
+  spot.position.set(0, 1, 2);
+  b.add(new THREE.DirectionalLight(0xffffff, 1), spot, point);
+  return movedUnderOtherLights(new THREE.Scene(), b, true);
+});
+
+await test('CompileBudget: an ArrayCamera on a turning rig is culled as three culls it', async () => {
+  const r = makeRenderer();
+  const sub = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
+  (sub as THREE.PerspectiveCamera & { viewport: THREE.Vector4 }).viewport = new THREE.Vector4(0, 0, 64, 64);
+  // its one camera looks backwards: three r187 culls with it, r186 with the array camera's own frustum
+  sub.rotation.y = Math.PI;
+  const cam = new THREE.ArrayCamera([sub]);
+  cam.add(sub);
+  const rig = new THREE.Group();
+  rig.add(cam);
+  const scene = new THREE.Scene();
+  scene.add(rig);
+  const geometry = new THREE.PlaneGeometry(0.01, 0.01);
+  const mat = new THREE.MeshBasicMaterial();
+  const plain = new THREE.Mesh(geometry, mat);
+  plain.frustumCulled = false;
+  scene.add(plain);
+  // three meshes of 50,000 instances (3.2 MB each), ahead of the array camera, behind its camera
+  const meshes = [0, 1, 2].map((i) => {
+    const m = new THREE.InstancedMesh(geometry, mat, 50000);
+    m.position.set(i * 0.3 - 0.3, 0, -6);
+    scene.add(m);
+    return m;
+  });
+  const budget = new CompileBudget({ perFrame: 8, uploadBytesPerFrame: 4 * 1024 * 1024 });
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  const remove = meshes.map((m) => (scene.remove(m), m));
+  draw();
+  scene.add(...remove);
+  budget.start();
+  const perFrame: number[] = [];
+  const count = () => meshes.filter((m) => instanceUploads(m) > 0).length;
+  for (let f = 0; f < 10; f++) {
+    // the rig turns round halfway
+    if (f === 5) rig.rotation.y = Math.PI;
+    const before = count();
+    draw();
+    perFrame.push(count() - before);
+    await frame();
+  }
+  budget.stop();
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 1, `a frame uploaded ${Math.max(...perFrame)} meshes of 3.2 MB (limit 4 MiB): ${perFrame.join(', ')}`);
+  assert(count() === 3, `${count()} of 3 uploaded`);
+  return `instanced meshes uploaded per frame (turned after five): ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: objects sharing a geometry over the limit are all drawn in the frame it goes', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  // about 3 MB, over a 1 MiB limit (the first upload of a frame goes anyway)
+  const geometry = new THREE.PlaneGeometry(0.2, 0.2, 300, 300);
+  const mat = new THREE.MeshBasicMaterial();
+  const warm = new THREE.Mesh(new THREE.PlaneGeometry(0.01, 0.01), mat);
+  scene.add(warm);
+  r.render(scene, cam);
+  for (let i = 0; i < 3; i++) {
+    const m = new THREE.Mesh(geometry, mat);
+    m.position.x = i * 0.3 - 0.3;
+    scene.add(m);
+  }
+  const budget = new CompileBudget({ perFrame: 8, uploadBytesPerFrame: 1024 * 1024 });
+  budget.start();
+  budget.before(r, scene, cam);
+  r.render(scene, cam);
+  budget.after();
+  const calls = r.info.render.calls;
+  budget.stop();
+  r.forceContextLoss();
+  assert(calls === 4, `${calls} draw calls in the frame the geometry went, not 4 (objects on it were held back)`);
+  return '4 draw calls: every object on the geometry was drawn';
+});
+
 await test('CompileBudget: static children of a moved parent are seen where three will draw them', () => {
   const r = makeRenderer();
   const cam = camera();

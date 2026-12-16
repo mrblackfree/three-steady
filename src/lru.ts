@@ -12,6 +12,8 @@
 
 /** Entries not done that one call passes over before it stops looking. */
 const MAX_BUSY = 32;
+/** Entries one call drops at most (what each costs is `onDrop`'s: a model's dispose); the rest go in the next calls. */
+const MAX_DROP = 16;
 
 /**
  * Marks `key` as just used and drops the oldest entries past `capacity`.
@@ -22,7 +24,8 @@ const MAX_BUSY = 32;
  * @param isDone  only entries for which this returns true are dropped (for example: skip models still loading). A call
  *                passes at most 32 entries that are not done (so it never walks a whole map of loading models), and moves
  *                those it passed to the end, just before `key`: the next call starts with the entries behind them.
- * @param onDrop  called for each dropped entry, to release what you made from it.
+ * @param onDrop  called for each dropped entry, to release what you made from it. A call drops at most 16 entries:
+ *                when many loads finish at once, the cache gets back to `capacity` over the next calls.
  * @returns the entries dropped.
  */
 export function touchRecent<K, V>(map: Map<K, V>, key: K, capacity: number, isDone?: (value: V) => boolean, onDrop?: (key: K, value: V) => void): number {
@@ -45,6 +48,7 @@ export function touchRecent<K, V>(map: Map<K, V>, key: K, capacity: number, isDo
     map.delete(k);
     dropped++;
     onDrop?.(k, v);
+    if (dropped >= MAX_DROP) break;
   }
   // loading entries passed over go behind the others (a load is a use), so they do not hold the next call up
   // (only what is still there, as it is now: onDrop may have changed the map)

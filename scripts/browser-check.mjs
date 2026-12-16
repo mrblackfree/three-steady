@@ -7,7 +7,13 @@ import { createServer } from 'vite';
 const root = fileURLToPath(new URL('../examples/demo/', import.meta.url));
 // THREE_PACKAGE=three186 runs the self-tests against the three.js r186 copy in devDependencies
 const pkg = process.env.THREE_PACKAGE;
-const alias = pkg ? [{ find: /^three$/, replacement: fileURLToPath(new URL(`../node_modules/${pkg}/build/three.module.js`, import.meta.url)) }] : [];
+const alias = pkg
+  ? [
+      { find: /^three$/, replacement: fileURLToPath(new URL(`../node_modules/${pkg}/build/three.module.js`, import.meta.url)) },
+      // its add-ons too (three/examples/jsm/...)
+      { find: /^three\/examples\/jsm\/(.*)$/, replacement: fileURLToPath(new URL(`../node_modules/${pkg}/examples/jsm/`, import.meta.url)) + '$1' },
+    ]
+  : [];
 const server = await createServer({ root, configFile: false, logLevel: 'error', resolve: { alias }, server: { port: 0, host: '127.0.0.1' } });
 await server.listen();
 const url = `${server.resolvedUrls.local[0]}selftest.html`;

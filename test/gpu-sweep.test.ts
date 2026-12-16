@@ -31,6 +31,52 @@ describe('GpuSweeper', () => {
     expect(sweeper.stats()).toEqual({ tracked: 2, disposed: 2, pending: 0 });
   });
 
+  it('lets go of the buffers of disposed geometries while new ones keep coming (the queue never empties)', () => {
+    const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 1, disposePerUpdate: 1 });
+    const scene = new THREE.Scene();
+    const geometries = new Set<THREE.BufferGeometry>();
+    for (let i = 0; i < 400; i++) {
+      scene.clear();
+      // two new meshes a frame, one disposed a frame: something always waits
+      for (let k = 0; k < 2; k++) {
+        const g = new THREE.BoxGeometry();
+        geometries.add(g);
+        scene.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial()));
+      }
+      sweeper.update(scene, 1);
+    }
+    expect(sweeper.stats().disposed).toBeGreaterThan(100);
+    expect(sweeper.stats().pending).toBeGreaterThan(0);
+    // what it holds for the batch is no more than the buffers of what still waits (a box: 3 attributes and an index)
+    const held = (sweeper as unknown as { queuedBuffers: Set<object> }).queuedBuffers.size;
+    expect(held).toBeLessThanOrEqual(4 * (sweeper.stats().pending + 2));
+  });
+
+  for (const how of ['comes back', 'is kept'] as const) {
+    it(`leaves a buffer shared with a geometry of the same batch that ${how}`, () => {
+      const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 2, disposePerUpdate: 1 });
+      const scene = new THREE.Scene();
+      const position = new THREE.BufferAttribute(new Float32Array(9), 3);
+      const a = new THREE.BufferGeometry().setAttribute('position', position);
+      const b = new THREE.BufferGeometry().setAttribute('position', position);
+      if (how === 'is kept') b.userData.keep = true;
+      const ma = new THREE.Mesh(a, new THREE.MeshBasicMaterial()), mb = new THREE.Mesh(b, ma.material);
+      scene.add(ma, mb);
+      sweeper.update(scene, 1);
+      scene.remove(ma, mb);
+      // three deletes the buffers of the attributes a geometry has when its dispose event goes out
+      let left: string[] | null = null;
+      a.addEventListener('dispose', () => (left = Object.keys(a.attributes)));
+      const bGone = disposals(b);
+      for (let i = 0; i < 12 && !left; i++) sweeper.update(scene, 1);
+      expect(left).toEqual([]);
+      if (how === 'comes back') scene.add(mb);
+      for (let i = 0; i < 6; i++) sweeper.update(scene, 1);
+      expect(bGone.n).toBe(0);
+      expect(a.attributes.position).toBe(position);
+    });
+  }
+
   it('counts extra roots as in use and never disposes userData.keep', () => {
     const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 2 });
     const scene = new THREE.Scene();
@@ -315,6 +361,50 @@ describe('GpuSweeper', () => {
     const gone = disposals(swapped);
     try {
       for (let i = 0; i < 40; i++) {
+        sweeper.update(scene, 0.25);
+        renderer.render(scene, cam);
+      }
+      expect(gone.n).toBe(0);
+    } finally {
+      sweeper.dispose();
+    }
+  });
+
+  it('with watch(), keeps a texture an onAfterRender puts back for the next draw of the same material', () => {
+    const scene = new THREE.Scene();
+    const cam = new THREE.PerspectiveCamera();
+    const mat = new THREE.ShaderMaterial({ uniforms: { tex: { value: null } } });
+    const first = new THREE.Mesh(new THREE.PlaneGeometry(), mat), second = new THREE.Mesh(new THREE.PlaneGeometry(), mat);
+    scene.add(first, second);
+    const temporary = bigData(), usual = bigData();
+    // three adds its listener when it uploads a texture: that is how the sweeper notes them
+    temporary.addEventListener('dispose', () => {});
+    usual.addEventListener('dispose', () => {});
+    // the first mesh draws with a texture of its own and puts the usual one back for the second
+    first.onBeforeRender = () => void (mat.uniforms.tex.value = temporary);
+    first.onAfterRender = () => void (mat.uniforms.tex.value = usual);
+    const renderer = {
+      render(this: THREE.WebGLRenderer, s: THREE.Scene, c: THREE.Camera) {
+        for (const o of [first, second]) {
+          o.onBeforeRender(this, s, c, o.geometry, mat, null as unknown as THREE.Group);
+          this.renderBufferDirect(c, s, o.geometry, mat, o, null as unknown as THREE.GeometryGroup);
+          o.onAfterRender(this, s, c, o.geometry, mat, null as unknown as THREE.Group);
+        }
+        // between frames the uniform holds neither: only the draws show them
+        mat.uniforms.tex.value = null;
+      },
+      renderBufferDirect() {},
+    } as unknown as THREE.WebGLRenderer;
+    const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 2, sweepable: () => true }).watch(renderer);
+    const gone = disposals(usual);
+    try {
+      // seen in a look, then only drawn
+      mat.uniforms.tex.value = usual;
+      sweeper.update(scene, 1);
+      sweeper.update(scene, 1);
+      expect(sweeper.stats().tracked).toBe(3);
+      mat.uniforms.tex.value = null;
+      for (let i = 0; i < 60; i++) {
         sweeper.update(scene, 0.25);
         renderer.render(scene, cam);
       }

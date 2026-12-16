@@ -44,9 +44,10 @@ describe('touchRecent', () => {
     touchRecent(m, 1000, 256, isDone);
     expect(calls).toBeLessThanOrEqual(32);
     expect(m.size).toBe(1001);
-    // once they are loaded, those past capacity go, oldest first
+    // once they are loaded, those past capacity go, oldest first, 16 a call
     for (let i = 0; i < 1000; i++) m.set(i, true);
-    touchRecent(m, 1000, 256, isDone);
+    expect(touchRecent(m, 1000, 256, isDone)).toBe(16);
+    while (m.size > 256) touchRecent(m, 1000, 256, isDone);
     // (the 32 passed over went behind the others: 32…999, 0…31, 1000)
     expect(m.size).toBe(256);
     expect([...m.keys()].slice(0, 2)).toEqual([777, 778]);

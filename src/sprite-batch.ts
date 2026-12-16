@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { ownListeners } from './internal.js';
 
 /**
  * Why this exists
@@ -6,8 +7,8 @@ import * as THREE from 'three';
  * Every `THREE.Sprite` is a draw call of its own. Glows add up fast: in the game this was taken from, the town kept
  * about fifty sprites on screen (a fountain show's lights and jets, braziers' flames), 49 of the town's 122 draw calls
  * on a phone. A `SpriteBatch` draws all of its sprites as one instanced quad, one draw call for the lot, looking the
- * way three draws a `Sprite`: same billboard, size, centre, colour, opacity, blending and fog. A batch can use up to
- * two textures.
+ * way three draws a `Sprite`: same billboard, size (the batch's own world scale included), centre, colour, opacity,
+ * blending, fog, logarithmic depth and texture `offset` / `repeat` / `rotation`. A batch can use up to two textures.
  *
  * A `BatchSprite` can stand in for a `Sprite` in code that only moves it, scales it and changes its centre, colour,
  * opacity and visibility (`sprite.material.opacity` and `sprite.material.color` read and write the instance's own
@@ -15,8 +16,9 @@ import * as THREE from 'three';
  * sprite's position is in the batch's space; keep the batch itself at the origin of its parent or move the batch).
  *
  * The batch copies its sprites into its buffers when `render()` updates the scene's world matrices, before three
- * uploads buffers, so every frame draws the sprites where they are in that frame. Only the buffers whose values
- * changed are uploaded again: still sprites cost no upload.
+ * uploads buffers, so every frame draws the sprites where they are in that frame (with `scene.matrixWorldAutoUpdate`
+ * off, call {@link SpriteBatch.copySprites} before `render()`). Only the buffers whose values changed are uploaded
+ * again: still sprites cost no upload, and a batch under a hidden parent is not read at all.
  */
 
 /** What code that drives a glow needs from it. A `THREE.Sprite` and a `BatchSprite` both fit. */
@@ -51,33 +53,47 @@ attribute vec3 iPos;
 attribute vec2 iScale;
 attribute vec3 iMisc;
 attribute vec4 iCol;
-varying vec2 vUv;
+uniform mat3 uvTransform0;
+uniform mat3 uvTransform1;
+varying vec2 vUv0;
+varying vec2 vUv1;
 varying vec4 vCol;
 varying float vPic;
 #include <common>
 #include <fog_pars_vertex>
+#include <logdepthbuf_pars_vertex>
 void main() {
-  vUv = uv;
+  // the texture's offset, repeat and rotation, as three applies a SpriteMaterial's map
+  vUv0 = (uvTransform0 * vec3(uv, 1.0)).xy;
+  #ifndef STEADY_ONE_MAP
+  vUv1 = (uvTransform1 * vec3(uv, 1.0)).xy;
+  #endif
   vCol = iCol;
   vPic = iMisc.z;
   vec4 mvPosition = modelViewMatrix * vec4(iPos, 1.0);
-  mvPosition.xy += (position.xy - (iMisc.xy - vec2(0.5))) * iScale;
+  // a sprite's size takes its parent's world scale, as a THREE.Sprite's does
+  vec2 worldScale = vec2(length(modelMatrix[0].xyz), length(modelMatrix[1].xyz));
+  mvPosition.xy += (position.xy - (iMisc.xy - vec2(0.5))) * iScale * worldScale;
   gl_Position = projectionMatrix * mvPosition;
+  #include <logdepthbuf_vertex>
   #include <fog_vertex>
 }`;
 const FRAG = /* glsl */ `
 uniform sampler2D map0;
 uniform sampler2D map1;
-varying vec2 vUv;
+varying vec2 vUv0;
+varying vec2 vUv1;
 varying vec4 vCol;
 varying float vPic;
 #include <common>
 #include <fog_pars_fragment>
+#include <logdepthbuf_pars_fragment>
 void main() {
+  #include <logdepthbuf_fragment>
   #ifdef STEADY_ONE_MAP
-  vec4 diffuseColor = vCol * texture2D(map0, vUv);
+  vec4 diffuseColor = vCol * texture2D(map0, vUv0);
   #else
-  vec4 diffuseColor = vCol * mix(texture2D(map0, vUv), texture2D(map1, vUv), vPic);
+  vec4 diffuseColor = vCol * mix(texture2D(map0, vUv0), texture2D(map1, vUv1), vPic);
   #endif
   vec3 outgoingLight = diffuseColor.rgb;
   #include <opaque_fragment>
@@ -100,6 +116,22 @@ export interface SpriteBatchOptions {
   /** Default `THREE.AdditiveBlending`, the usual choice for glows. */
   blending?: THREE.Blending;
   renderOrder?: number;
+}
+
+/** Sets `m` to the texture's uv transform (offset, repeat, rotation, centre), as three does for a material's map. */
+function uvTransform(t: THREE.Texture | null, m: THREE.Matrix3) {
+  if (!t) return;
+  if (t.matrixAutoUpdate) t.updateMatrix();
+  m.copy(t.matrix);
+}
+
+/** How many renderers have the geometry on the GPU: each adds its own dispose listener when it first uploads it. */
+function renderersOf(g: THREE.BufferGeometry): number {
+  const ls = (g as unknown as { _listeners?: { dispose?: unknown[] } })._listeners?.dispose;
+  let n = 0;
+  // a dispose listener of yours counts too (then whole buffers are uploaded, which is only slower)
+  if (ls) for (const fn of ls) if (!ownListeners.has(fn as object)) n++;
+  return n;
 }
 
 /** Small ids for renderers (a batch notes which one draws it). */
@@ -154,13 +186,20 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
     geo.setAttribute('iCol', col);
     geo.instanceCount = 0;
     const mat = new THREE.ShaderMaterial({
-      uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, { map0: { value: null }, map1: { value: null } }]),
+      uniforms: THREE.UniformsUtils.merge([
+        THREE.UniformsLib.fog,
+        { map0: { value: null }, map1: { value: null }, uvTransform0: { value: new THREE.Matrix3() }, uvTransform1: { value: new THREE.Matrix3() } },
+      ]),
       vertexShader: VERT,
       fragmentShader: FRAG,
       transparent: true,
       depthWrite: false,
       blending: options.blending ?? THREE.AdditiveBlending,
       fog: true,
+      // the quads always face the camera, but three turns a mesh's winding under a mirrored parent (a Sprite's it
+      // does not): drawn from both sides, in one pass
+      side: THREE.DoubleSide,
+      forceSinglePass: true,
     });
     // one texture: one texture read per pixel instead of two
     if (!texture1 || texture1 === texture0) mat.defines = { STEADY_ONE_MAP: '' };
@@ -175,6 +214,11 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
     this.col = col;
     this.attrs = [pos, scl, misc, col];
     this.ranges = this.attrs.map(() => ({ start: 0, count: 0 }));
+    // a second renderer can upload the buffers without drawing the batch (its material hidden for a frame): seen here
+    const uploaded = () => {
+      if (!this.shared && renderersOf(geo) > 1) this.share();
+    };
+    for (const a of this.attrs) a.onUpload(uploaded);
     // the sprites can be anywhere: the quad's own bounds say nothing about them
     this.frustumCulled = false;
     this.renderOrder = options.renderOrder ?? 0;
@@ -186,18 +230,33 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
       if (renderer && !this.shared) {
         const id = rendererId(renderer);
         if (!this.drawer) this.drawer = id;
-        else if (id !== this.drawer) {
-          // the new one may have uploaded earlier without drawing (a hidden material): every buffer goes again, whole
-          this.shared = true;
-          for (const a of this.attrs) {
-            a.updateRanges.length = 0;
-            a.needsUpdate = true;
-          }
-        }
+        // the new one may have uploaded earlier without drawing (a hidden material): every buffer goes again, whole
+        else if (id !== this.drawer) this.share();
       }
       if (!this.synced) this.sync();
       this.synced = false;
+      const u = this.material.uniforms;
+      uvTransform(u.map0.value as THREE.Texture | null, u.uvTransform0.value as THREE.Matrix3);
+      uvTransform(u.map1.value as THREE.Texture | null, u.uvTransform1.value as THREE.Matrix3);
     };
+  }
+
+  /** From now on whole buffers are uploaded, starting with all of them. */
+  private share() {
+    this.shared = true;
+    for (const a of this.attrs) {
+      a.updateRanges.length = 0;
+      a.needsUpdate = true;
+    }
+  }
+
+  /**
+   * Copies the sprites into the batch's buffers now. `render()` does it when it updates the scene's world matrices;
+   * call this before `render()` when the scene's `matrixWorldAutoUpdate` is off, or the sprites are drawn a frame late.
+   */
+  copySprites(): void {
+    this.sync();
+    this.synced = true;
   }
 
   /**
@@ -206,7 +265,9 @@ export class SpriteBatch extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE
    */
   override updateMatrixWorld(force?: boolean): void {
     super.updateMatrixWorld(force);
-    if (!this.visible) return;
+    // three updates the matrices of hidden objects too: a batch under a hidden parent is not read (it is read again in
+    // the update of the frame it shows in), but under a hidden LOD level it is: three picks the levels after this
+    for (let o: THREE.Object3D | null = this; o; o = o.parent) if (!o.visible && !(o.parent as THREE.LOD | null)?.isLOD) return;
     this.sync();
     this.synced = true;
   }

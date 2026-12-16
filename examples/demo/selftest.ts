@@ -13,6 +13,7 @@ import {
   unrollPointLights,
   warmScene,
 } from '../../src/index.js';
+import { LightProbeGridWebGL } from 'three/examples/jsm/lighting/LightProbeGridWebGL.js';
 
 // before any material exists
 singlePassGlows();
@@ -45,6 +46,37 @@ const camera = () => {
 };
 const programOf = (r: THREE.WebGLRenderer, m: THREE.Material) => (r.properties.get(m) as { currentProgram?: object }).currentProgram;
 const programCount = (r: THREE.WebGLRenderer) => r.info.programs?.length ?? 0;
+/** Loses the renderer's context and waits until it is back (and every listener of the restore has run). */
+async function loseAndRestore(r: THREE.WebGLRenderer) {
+  const ext = r.getContext().getExtension('WEBGL_lose_context')!;
+  const back = new Promise<void>((res) => r.domElement.addEventListener('webglcontextrestored', () => res(), { once: true }));
+  ext.loseContext();
+  await sleep(20);
+  ext.restoreContext();
+  await Promise.race([back, sleep(2000)]);
+  await sleep(0);
+}
+/** A light with a shadow drawn on request only, and casters that note when the shadow pass draws them. */
+function staticShadowScene(casters: number, tag: string) {
+  const scene = new THREE.Scene();
+  const light = new THREE.DirectionalLight(0xffffff, 1);
+  light.position.set(0, 3, 3);
+  light.castShadow = true;
+  light.shadow.autoUpdate = false;
+  light.shadow.needsUpdate = true;
+  scene.add(light);
+  const drawn = new Set<THREE.Object3D>();
+  for (let i = 0; i < casters; i++) {
+    const m = new THREE.MeshLambertMaterial();
+    m.defines = { [tag]: i };
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.2, 0.2), m);
+    mesh.position.x = i * 0.3 - 0.45;
+    mesh.castShadow = true;
+    mesh.onBeforeShadow = () => void drawn.add(mesh);
+    scene.add(mesh);
+  }
+  return { scene, light, drawn };
+}
 
 async function test(name: string, fn: () => Promise<string> | string) {
   try {
@@ -440,6 +472,209 @@ await test('guardContextLoss: no exception in the gap before webglcontextlost, o
   assert(programOf(r, m), 'no program after restore');
   guard.dispose();
   return `in the loss gap: without guard ${control}, with guard ${withGuard}; real loss: onGone asked ${gone}×, restored and drawing again`;
+});
+
+await test('guardContextLoss: a loss in the middle of the shadow pass leaves the render target as it was', () => {
+  const r = makeRenderer();
+  r.shadowMap.enabled = true;
+  const guard = guardContextLoss(r);
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const l = new THREE.DirectionalLight(0xffffff, 1);
+  l.position.set(0, 3, 3);
+  l.castShadow = true;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.5), new THREE.MeshLambertMaterial());
+  mesh.castShadow = true;
+  scene.add(l, mesh);
+  // the context goes while three compiles the shadow pass's depth program (its first shader of this renderer)
+  const gl = r.getContext() as WebGL2RenderingContext & Record<string, unknown>;
+  const own = { isContextLost: gl.isContextLost, createShader: gl.createShader };
+  let gone = false;
+  gl.isContextLost = () => gone;
+  gl.createShader = () => {
+    gone = true;
+    return null;
+  };
+  let threw = false;
+  try {
+    r.render(scene, cam);
+  } catch {
+    threw = true;
+  } finally {
+    Object.assign(gl, own);
+  }
+  const target = r.getRenderTarget();
+  guard.dispose();
+  r.forceContextLoss();
+  assert(!threw, 'render threw');
+  assert(target === null, `the render target left selected is ${target === l.shadow.map ? 'the shadow map' : 'another one'}, not the canvas`);
+  return 'the canvas is selected again after the render the loss cut short';
+});
+
+await test('guardContextLoss: a light drawn on request only gets its shadow drawn again after a restore', async () => {
+  const r = makeRenderer();
+  r.shadowMap.enabled = true;
+  let restored = 0;
+  const guard = guardContextLoss(r, { onRestored: () => restored++ });
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const l = new THREE.DirectionalLight(0xffffff, 1);
+  l.position.set(0, 3, 3);
+  l.castShadow = true;
+  l.shadow.autoUpdate = false;
+  l.shadow.needsUpdate = true;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.5), new THREE.MeshLambertMaterial());
+  mesh.castShadow = true;
+  let shadowDraws = 0;
+  mesh.onBeforeShadow = () => void shadowDraws++;
+  scene.add(l, mesh);
+  r.render(scene, cam);
+  const before = shadowDraws;
+  const ext = r.getContext().getExtension('WEBGL_lose_context')!;
+  ext.loseContext();
+  await sleep(20);
+  ext.restoreContext();
+  for (let i = 0; i < 50 && restored === 0; i++) await sleep(20);
+  shadowDraws = 0;
+  r.render(scene, cam);
+  const after = shadowDraws;
+  guard.dispose();
+  r.forceContextLoss();
+  assert(before === 1, `the shadow was drawn ${before} times before the loss`);
+  assert(restored === 1, 'the context did not come back');
+  assert(after === 1, `the shadow was drawn ${after} times after the restore (its map on the new GPU is empty)`);
+  return 'the static shadow was drawn again in the first render after the restore';
+});
+
+await test('guardContextLoss + CompileBudget: after a restore, a shadow drawn on request ends up with every caster', async () => {
+  const r = makeRenderer();
+  r.shadowMap.enabled = true;
+  const guard = guardContextLoss(r);
+  const cam = camera();
+  const { scene, drawn } = staticShadowScene(4, 'STEADY_RESTORED_CASTER');
+  r.render(scene, cam);
+  await loseAndRestore(r);
+  // the new GPU has no program: the budget lets the casters in one a frame
+  const budget = new CompileBudget({ perFrame: 1, slowFrameMs: 1e9 });
+  budget.start();
+  budget.stop();
+  let last = 0;
+  for (let f = 0; f < 30; f++) {
+    drawn.clear();
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+    if (drawn.size) last = drawn.size;
+    await frame();
+  }
+  guard.dispose();
+  r.forceContextLoss();
+  assert(!budget.active, 'the budget did not end');
+  assert(last === 4, `the last shadow drawn after the restore had ${last} of 4 casters`);
+  return 'the shadow was asked for again until every caster was in it';
+});
+
+await test('guardContextLoss + warmScene: after a restore, the first real frame draws the shadow with every caster', async () => {
+  const r = makeRenderer();
+  r.shadowMap.enabled = true;
+  const guard = guardContextLoss(r);
+  const cam = camera();
+  const { scene, drawn } = staticShadowScene(3, 'STEADY_RESTORED_WARM');
+  r.render(scene, cam);
+  await loseAndRestore(r);
+  await warmScene(r, scene, cam);
+  drawn.clear();
+  r.render(scene, cam);
+  const n = drawn.size;
+  guard.dispose();
+  r.forceContextLoss();
+  assert(n === 3, `the first real frame drew the shadow with ${n} of 3 casters`);
+  return 'the first real frame drew the shadow with all 3 casters';
+});
+
+await test('guardContextLoss: with the shadow map drawn on request, every scene gets its shadows again after a restore', async () => {
+  const r = makeRenderer();
+  r.shadowMap.enabled = true;
+  r.shadowMap.autoUpdate = false;
+  const guard = guardContextLoss(r);
+  const cam = camera();
+  const a = staticShadowScene(1, 'STEADY_TWO_SCENES_A'), b = staticShadowScene(1, 'STEADY_TWO_SCENES_B');
+  for (const s of [a, b]) {
+    r.shadowMap.needsUpdate = true;
+    r.render(s.scene, cam);
+  }
+  await loseAndRestore(r);
+  a.drawn.clear();
+  b.drawn.clear();
+  r.render(a.scene, cam);
+  r.render(b.scene, cam);
+  const got = [a.drawn.size, b.drawn.size];
+  guard.dispose();
+  r.forceContextLoss();
+  assert(got[0] === 1 && got[1] === 1, `shadows drawn after the restore: scene a ${got[0]}, scene b ${got[1]}`);
+  return 'both scenes drew their shadows in their first render after the restore';
+});
+
+await test('guardContextLoss: a render target selected before the loss is drawn into after the restore', async () => {
+  const r = makeRenderer();
+  const guard = guardContextLoss(r);
+  const cam = camera();
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(1, 0, 0);
+  const rt = new THREE.WebGLRenderTarget(8, 8);
+  r.setRenderTarget(rt);
+  r.render(scene, cam);
+  await loseAndRestore(r);
+  scene.background = new THREE.Color(0, 1, 0);
+  // still selected: no setRenderTarget after the restore
+  r.render(scene, cam);
+  const px = new Uint8Array(4);
+  r.readRenderTargetPixels(rt, 4, 4, 1, 1, px);
+  const selected = r.getRenderTarget() === rt;
+  guard.dispose();
+  r.forceContextLoss();
+  assert(selected, 'the render target was not selected any more');
+  assert(px[1] > 200 && px[0] < 50, `the render target holds rgb(${px[0]}, ${px[1]}, ${px[2]}), not the green of the render after the restore`);
+  return 'the render after the restore went into the render target';
+});
+
+await test('guardContextLoss: a loss in the transmission pass leaves tone mapping and the camera viewport as they were', () => {
+  const r = makeRenderer();
+  r.toneMapping = THREE.ACESFilmicToneMapping;
+  const guard = guardContextLoss(r);
+  const cam = camera() as THREE.PerspectiveCamera & { viewport?: THREE.Vector4 };
+  const viewport = new THREE.Vector4(0, 0, 64, 64);
+  cam.viewport = viewport;
+  const scene = new THREE.Scene();
+  const opaque = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color: 0x3366ff }));
+  opaque.position.z = -1;
+  const glass = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.5), new THREE.MeshPhysicalMaterial({ transmission: 1, roughness: 0 }));
+  scene.add(opaque, glass);
+  // the context goes while three compiles the opaque object's program for the transmission pass (its first shader)
+  const gl = r.getContext() as WebGL2RenderingContext & Record<string, unknown>;
+  const own = { isContextLost: gl.isContextLost, createShader: gl.createShader };
+  let gone = false;
+  gl.isContextLost = () => gone;
+  gl.createShader = () => {
+    gone = true;
+    return null;
+  };
+  let threw = false;
+  try {
+    r.render(scene, cam);
+  } catch {
+    threw = true;
+  } finally {
+    Object.assign(gl, own);
+  }
+  const tone = r.toneMapping, vp = cam.viewport;
+  guard.dispose();
+  r.forceContextLoss();
+  assert(!threw, 'render threw');
+  assert(gone, 'no shader was made (test is not meaningful)');
+  assert(tone === THREE.ACESFilmicToneMapping, `tone mapping is ${tone} after the loss (ACES is ${THREE.ACESFilmicToneMapping})`);
+  assert(vp === viewport, 'the camera lost its viewport');
+  return 'tone mapping and the camera viewport are as they were';
 });
 
 /* ---------- compile budget ---------- */
@@ -1705,6 +1940,244 @@ await test('CompileBudget: a scene drawn by two renderers keeps the budget while
   return `renderer a, programs per frame: ${perFrame.join(', ')}`;
 });
 
+await test('CompileBudget: two renderers drawing the same transparent double-sided materials let the budget end', async () => {
+  const ra = makeRenderer(), rb = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  for (let i = 0; i < 3; i++) {
+    const m = new THREE.MeshBasicMaterial({ transparent: true, side: THREE.DoubleSide, opacity: 0.5 });
+    m.defines = { STEADY_GLASS_TWO: i };
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+    mesh.position.x = i * 0.3 - 0.3;
+    scene.add(mesh);
+  }
+  const budget = new CompileBudget({ perFrame: 2, slowFrameMs: 1e9 });
+  const draw = (r: THREE.WebGLRenderer) => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  budget.start();
+  budget.stop();
+  let frames = 0;
+  for (; frames < 40 && budget.active; frames++) {
+    draw(ra);
+    draw(rb);
+    await frame();
+  }
+  const programs = programCount(ra) + programCount(rb);
+  ra.forceContextLoss();
+  rb.forceContextLoss();
+  assert(!budget.active, `the budget still ran after ${frames} frames (${programs} programs made)`);
+  return `ended after ${frames} frames, ${programs} programs in the two renderers`;
+});
+
+await test('CompileBudget: a two-pass material changed by two version steps (alphaTest, then needsUpdate) waits for its turn', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const mats: THREE.MeshBasicMaterial[] = [];
+  for (let i = 0; i < 5; i++) {
+    const m = new THREE.MeshBasicMaterial({ transparent: true, side: THREE.DoubleSide, opacity: 0.5 });
+    m.defines = { STEADY_TWO_STEP: i };
+    mats.push(m);
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+    mesh.position.x = i * 0.25 - 0.5;
+    scene.add(mesh);
+  }
+  const budget = new CompileBudget({ perFrame: 2, slowFrameMs: 1e9 });
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  budget.start();
+  for (let f = 0; f < 8; f++) draw();
+  // alphaTest from 0 bumps the version once, needsUpdate once more: a new program (ALPHATEST) for each
+  for (const m of mats) {
+    m.alphaTest = 0.5;
+    m.needsUpdate = true;
+  }
+  const per: number[] = [];
+  for (let f = 0; f < 8; f++) {
+    const before = programCount(r);
+    draw();
+    per.push(programCount(r) - before);
+  }
+  r.forceContextLoss();
+  assert(per.reduce((x, y) => x + y, 0) >= 5, `only ${per.reduce((x, y) => x + y, 0)} new programs (test is not meaningful)`);
+  assert(Math.max(...per) <= 2, `a frame made ${Math.max(...per)} programs (perFrame 2): ${per.join(', ')}`);
+  return `programs per frame after the change: ${per.join(', ')}`;
+});
+
+await test('CompileBudget: a change to a two-pass material forgets the kinds of object it had programs for', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const mats: THREE.MeshBasicMaterial[] = [];
+  for (let i = 0; i < 2; i++) {
+    const m = new THREE.MeshBasicMaterial({ transparent: true, side: THREE.DoubleSide, opacity: 0.5 });
+    m.defines = { STEADY_TWO_KINDS: i };
+    mats.push(m);
+    const plain = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+    plain.position.set(i * 0.5 - 0.5, 0.25, 0);
+    const inst = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.2, 0.2), m, 1);
+    inst.position.set(i * 0.5 - 0.5, -0.25, 0);
+    scene.add(plain, inst);
+  }
+  const budget = new CompileBudget({ perFrame: 2, slowFrameMs: 1e9 });
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  budget.start();
+  for (let f = 0; f < 10; f++) draw();
+  // one version step: every kind of object needs a new program (two passes each)
+  for (const m of mats) {
+    m.defines = { ...m.defines, STEADY_TWO_KINDS_B: 1 };
+    m.needsUpdate = true;
+  }
+  const per: number[] = [];
+  for (let f = 0; f < 10; f++) {
+    const before = programCount(r);
+    draw();
+    per.push(programCount(r) - before);
+  }
+  r.forceContextLoss();
+  assert(per.reduce((x, y) => x + y, 0) >= 4, `only ${per.reduce((x, y) => x + y, 0)} new programs (test is not meaningful)`);
+  assert(Math.max(...per) <= 2, `a frame made ${Math.max(...per)} programs (perFrame 2): ${per.join(', ')}`);
+  return `programs per frame after the change: ${per.join(', ')}`;
+});
+
+await test('CompileBudget: a new renderer does not take another renderer’s uploads for its own', () => {
+  const ra = makeRenderer(), rb = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const mat = new THREE.MeshBasicMaterial();
+  for (let i = 0; i < 6; i++) {
+    // 6 geometries of about 1.5 MB
+    const g = new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(125000 * 3), 3));
+    const mesh = new THREE.Mesh(g, mat);
+    mesh.frustumCulled = false;
+    scene.add(mesh);
+  }
+  // renderer a draws everything without a budget
+  ra.render(scene, cam);
+  const budget = new CompileBudget({ uploadBytesPerFrame: 4 * 1024 * 1024 });
+  budget.start();
+  const per: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = rb.info.memory.geometries;
+    budget.before(rb, scene, cam);
+    rb.render(scene, cam);
+    budget.after();
+    per.push(rb.info.memory.geometries - before);
+  }
+  ra.forceContextLoss();
+  rb.forceContextLoss();
+  assert(Math.max(...per) <= 3, `renderer b uploaded ${Math.max(...per)} geometries of 1.5 MB in one frame (limit 4 MiB): ${per.join(', ')}`);
+  assert(per.reduce((x, y) => x + y, 0) === 6, `${per.reduce((x, y) => x + y, 0)} of 6 uploaded`);
+  return `renderer b, geometries per frame: ${per.join(', ')}`;
+});
+
+await test('CompileBudget: a new renderer whose first upload was a morphed geometry still spreads the rest', () => {
+  const ra = makeRenderer(), rb = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const mat = new THREE.MeshBasicMaterial();
+  for (let i = 0; i < 6; i++) {
+    // about 1.5 MB of position and 1.5 MB of morph target each
+    const g = new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(125000 * 3), 3));
+    g.morphAttributes.position = [new THREE.BufferAttribute(new Float32Array(125000 * 3), 3)];
+    const mesh = new THREE.Mesh(g, mat);
+    mesh.frustumCulled = false;
+    scene.add(mesh);
+  }
+  ra.render(scene, cam);
+  // one geometry a frame (three adds its morph-texture listener beside its own to the first one)
+  const budget = new CompileBudget({ uploadBytesPerFrame: 2 * 1024 * 1024 });
+  budget.start();
+  const per: number[] = [];
+  for (let f = 0; f < 8; f++) {
+    const before = rb.info.memory.geometries;
+    budget.before(rb, scene, cam);
+    rb.render(scene, cam);
+    budget.after();
+    per.push(rb.info.memory.geometries - before);
+  }
+  ra.forceContextLoss();
+  rb.forceContextLoss();
+  assert(per[0] >= 1, `renderer b uploaded nothing in its first frame: ${per.join(', ')}`);
+  assert(Math.max(...per) <= 2, `renderer b uploaded ${Math.max(...per)} morphed geometries of 3 MB in one frame (limit 2 MiB): ${per.join(', ')}`);
+  return `renderer b, geometries per frame: ${per.join(', ')}`;
+});
+
+await test('CompileBudget: an LOD on a layer the camera does not see keeps the level three leaves it at', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const lod = new THREE.LOD();
+  const near = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), new THREE.MeshBasicMaterial());
+  const far = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), new THREE.MeshBasicMaterial());
+  lod.addLevel(near, 0);
+  lod.addLevel(far, 2);
+  // the LOD itself on layer 3 (three does not update it), its levels on the camera's layer
+  lod.layers.set(3);
+  scene.add(lod);
+  // left on the near level (an update for this camera, 4 away, would pick the far one)
+  near.visible = true;
+  far.visible = false;
+  const budget = new CompileBudget();
+  budget.start();
+  budget.before(r, scene, cam);
+  const during = [near.visible, far.visible];
+  r.render(scene, cam);
+  budget.after();
+  r.forceContextLoss();
+  assert(during[0] && !during[1], `the budget switched the LOD's levels (near ${during[0]}, far ${during[1]}); three leaves them as they were`);
+  return 'the levels stayed as three leaves them';
+});
+
+await test('CompileBudget: light probe grids count as lights', async () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const mats: THREE.Material[] = [];
+  for (let i = 0; i < 6; i++) {
+    const m = new THREE.MeshBasicMaterial();
+    m.defines = { STEADY_GRID: i };
+    mats.push(m);
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+    mesh.position.x = i * 0.25 - 0.6;
+    scene.add(mesh);
+  }
+  const budget = new CompileBudget({ perFrame: 2, slowFrameMs: 1e9 });
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  draw();
+  budget.start();
+  draw();
+  // three's own grid (r186: an Object3D, r187: a Light; r187 counts it once baked, which a texture stands for here):
+  // three makes every material's program again
+  const grid = new LightProbeGridWebGL(4, 4, 4, 2, 2, 2) as unknown as THREE.Object3D & { texture: unknown };
+  grid.texture = new THREE.Data3DTexture(new Uint8Array(4), 1, 1, 1);
+  scene.add(grid);
+  const per: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = programCount(r);
+    draw();
+    per.push(programCount(r) - before);
+  }
+  r.forceContextLoss();
+  assert(per.reduce((x, y) => x + y, 0) > 0, 'adding the grid made no programs (test is not meaningful)');
+  assert(Math.max(...per) <= 2, `a frame made ${Math.max(...per)} programs (perFrame 2): ${per.join(', ')}`);
+  return `programs per frame after the grid came: ${per.join(', ')}`;
+});
+
 /** Four lit materials drawn (and their programs made) in scene a, then also put into scene b. */
 async function movedUnderOtherLights(a: THREE.Scene, b: THREE.Scene, warmB: boolean, aBeforeBudget = false) {
   const r = makeRenderer();
@@ -2527,6 +3000,154 @@ await test('warmScene: an object removed before its turn is stood in for by anot
   return `${compiled} programs; the material was compiled with the other object`;
 });
 
+await test('warmScene: lights on layers the camera does not see stay out of the warm-up', async () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const l = new THREE.DirectionalLight(0xffffff, 1);
+  l.layers.set(2);
+  scene.add(l);
+  for (let i = 0; i < 3; i++) {
+    const m = new THREE.MeshLambertMaterial();
+    m.defines = { STEADY_UNSEEN_LIGHT: i };
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+    mesh.position.x = i * 0.3 - 0.3;
+    scene.add(mesh);
+  }
+  const warmed = await warmScene(r, scene, cam);
+  const before = programCount(r);
+  r.render(scene, cam);
+  const more = programCount(r) - before;
+  r.forceContextLoss();
+  assert(warmed >= 3, `${warmed} programs warmed (test is not meaningful)`);
+  assert(more === 0, `the first real frame made ${more} more programs`);
+  return `${warmed} programs warmed, none made in the first real frame`;
+});
+
+await test('warmScene: a removed object is stood in for by one of its kind, also after another kind got its program', async () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const m = new THREE.MeshBasicMaterial();
+  m.defines = { STEADY_STAND_KIND: 1 };
+  const plain = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+  const picked = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.2, 0.2), m, 1);
+  const standIn = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.2, 0.2), m, 1);
+  picked.position.x = 0.3;
+  standIn.position.x = -0.3;
+  scene.add(plain, picked, standIn);
+  const render = r.render;
+  let renders = 0;
+  r.render = function (this: THREE.WebGLRenderer, s: THREE.Object3D, c: THREE.Camera) {
+    render.call(this, s, c);
+    // after the plain mesh's frame, the instanced mesh picked leaves
+    if (++renders === 1) scene.remove(picked);
+  };
+  try {
+    await warmScene(r, scene, cam);
+  } finally {
+    r.render = render;
+  }
+  const before = programCount(r);
+  r.render(scene, cam);
+  const more = programCount(r) - before;
+  r.forceContextLoss();
+  assert(more === 0, `the first real frame made ${more} more programs (the instanced kind was not warmed)`);
+  return 'the instanced kind was warmed with the other instanced mesh';
+});
+
+await test('warmScene: an object added on every layer while it warms is not drawn in the warm-up', async () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  for (let i = 0; i < 3; i++) {
+    const m = new THREE.MeshBasicMaterial();
+    m.defines = { STEADY_ADDED_ALL: i };
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+    mesh.position.x = i * 0.3 - 0.3;
+    scene.add(mesh);
+  }
+  const late = new THREE.MeshBasicMaterial();
+  late.defines = { STEADY_ADDED_ALL: 99 };
+  const lateMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), late);
+  lateMesh.layers.enableAll();
+  const render = r.render;
+  let renders = 0;
+  r.render = function (this: THREE.WebGLRenderer, s: THREE.Object3D, c: THREE.Camera) {
+    render.call(this, s, c);
+    if (++renders === 1) scene.add(lateMesh);
+  };
+  try {
+    await warmScene(r, scene, cam);
+  } finally {
+    r.render = render;
+  }
+  const drawn = !!programOf(r, late);
+  r.forceContextLoss();
+  assert(renders >= 3, `${renders} warm-up frames (test is not meaningful)`);
+  assert(!drawn, 'the object added while warming was drawn in a warm-up frame');
+  return 'the object added on every layer stayed hidden while warming';
+});
+
+await test('warmScene: a mesh whose group was removed counts as removed', async () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const m = new THREE.MeshBasicMaterial();
+  m.defines = { STEADY_GROUP_GONE: 1 };
+  const group = new THREE.Group();
+  const picked = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+  group.add(picked);
+  const standIn = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), m);
+  standIn.position.x = -0.3;
+  const first = new THREE.MeshBasicMaterial();
+  first.defines = { STEADY_GROUP_GONE: 0 };
+  scene.add(new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.2), first), group, standIn);
+  const render = r.render;
+  let renders = 0, pickedDrawn = 0;
+  picked.onBeforeRender = () => void pickedDrawn++;
+  r.render = function (this: THREE.WebGLRenderer, s: THREE.Object3D, c: THREE.Camera) {
+    render.call(this, s, c);
+    // after the first warm-up frame the group (not the mesh) leaves: the mesh keeps its parent
+    if (++renders === 1) scene.remove(group);
+  };
+  try {
+    await warmScene(r, scene, cam);
+  } finally {
+    r.render = render;
+  }
+  const got = !!programOf(r, m);
+  r.forceContextLoss();
+  assert(got, 'the material of the mesh whose group left was never compiled (the warm-up frame drew nothing)');
+  return 'the material was compiled with the other object';
+});
+
+await test('warmScene: a shadow drawn on request is asked for again after warming', async () => {
+  const r = makeRenderer();
+  r.shadowMap.enabled = true;
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const l = new THREE.DirectionalLight(0xffffff, 1);
+  l.position.set(0, 3, 3);
+  l.castShadow = true;
+  l.shadow.autoUpdate = false;
+  l.shadow.needsUpdate = true;
+  scene.add(l);
+  for (let i = 0; i < 3; i++) {
+    const m = new THREE.MeshLambertMaterial();
+    m.defines = { STEADY_WARM_SHADOW: i };
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.2, 0.2), m);
+    mesh.position.x = i * 0.3 - 0.3;
+    mesh.castShadow = true;
+    scene.add(mesh);
+  }
+  await warmScene(r, scene, cam);
+  const owed = l.shadow.needsUpdate;
+  r.forceContextLoss();
+  assert(owed, 'the shadow was drawn with one caster and not asked for again');
+  return 'the shadow is still asked for, for the scene’s first real frame';
+});
+
 await test('warmScene: puts every object back, shared layers included, and hides objects added while it warms', async () => {
   const r = makeRenderer();
   const cam = camera();
@@ -2617,6 +3238,155 @@ await test('SpriteBatch: each frame draws the sprites where they are in that fra
   assert(firstLeft > 128, `the first frame did not show the sprite (red ${firstLeft} where it should be)`);
   assert(right > 128 && left < 64, `after a move the sprite was drawn where it was a frame earlier (left ${left}, right ${right})`);
   return `first frame shows the sprite; after a move it is drawn at its new place (left ${left}, right ${right})`;
+});
+
+await test('SpriteBatch: under a mirrored parent it is drawn as THREE.Sprite is', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const tex = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+  tex.needsUpdate = true;
+  const scene = new THREE.Scene();
+  const group = new THREE.Group();
+  group.scale.x = -1;
+  scene.add(group);
+  const batch = new SpriteBatch(tex);
+  group.add(batch);
+  batch.addSprite(0xffffff, 1).scale.setScalar(0.5);
+  r.render(scene, cam);
+  const px = new Uint8Array(4);
+  const gl = r.getContext();
+  gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  r.forceContextLoss();
+  assert(px[0] > 200, `the centre is rgb(${px[0]}, ${px[1]}, ${px[2]}): the sprite was culled`);
+  return 'the sprite is drawn under a parent with scale.x = -1';
+});
+
+await test('SpriteBatch: a batch in an LOD level shown again draws where its sprites are now', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const tex = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+  tex.needsUpdate = true;
+  const scene = new THREE.Scene();
+  const lod = new THREE.LOD();
+  const near = new THREE.Group(), far = new THREE.Group();
+  lod.addLevel(near, 0);
+  lod.addLevel(far, 2);
+  scene.add(lod);
+  const batch = new SpriteBatch(tex);
+  near.add(batch);
+  const s = batch.addSprite(0xffffff, 1);
+  s.scale.setScalar(0.15);
+  const gl = r.getContext();
+  const lit = (x: number, y: number) => {
+    const px = new Uint8Array(4);
+    gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    return px[0] > 200;
+  };
+  cam.position.z = 1;
+  r.render(scene, cam);
+  const first = lit(32, 32);
+  // far away: the near level (and the batch) hidden; the sprite moves meanwhile
+  cam.position.z = 4;
+  r.render(scene, cam);
+  s.position.x = 0.25;
+  cam.position.z = 1;
+  r.render(scene, cam);
+  const centre = lit(32, 32);
+  // 0.25 at distance 1, half-height tan(25°): about 17 pixels right of the centre
+  const moved = lit(49, 32) || lit(50, 32) || lit(48, 32);
+  r.forceContextLoss();
+  assert(first, 'the sprite was not drawn at first (test is not meaningful)');
+  assert(!centre && moved, `the shown batch drew its sprite ${centre ? 'where it was before' : 'nowhere'}`);
+  return 'the batch shown again drew the sprite at its new place';
+});
+
+await test('SpriteBatch: looks like THREE.Sprite under a scaled parent, a texture offset and logarithmic depth', () => {
+  const r = new THREE.WebGLRenderer({ antialias: false, preserveDrawingBuffer: true, logarithmicDepthBuffer: true });
+  r.setSize(64, 64, false);
+  r.setPixelRatio(1);
+  document.getElementById('canvases')!.append(r.domElement);
+  const cam = camera();
+  // red | blue, shown through offset and repeat: only the blue half
+  const tex = new THREE.DataTexture(new Uint8Array([255, 0, 0, 255, 0, 0, 255, 255]), 2, 1);
+  tex.magFilter = tex.minFilter = THREE.NearestFilter;
+  tex.offset.set(0.5, 0);
+  tex.repeat.set(0.5, 1);
+  tex.needsUpdate = true;
+  const draw = (batched: boolean) => {
+    const scene = new THREE.Scene();
+    // an opaque wall in front of the left half of the sprite
+    const wall = new THREE.Mesh(new THREE.PlaneGeometry(1, 3), new THREE.MeshBasicMaterial({ color: 0x00ff00 }));
+    wall.position.set(-0.5, 0, 0.5);
+    scene.add(wall);
+    const group = new THREE.Group();
+    group.scale.setScalar(2);
+    scene.add(group);
+    if (batched) {
+      const batch = new SpriteBatch(tex, null, { blending: THREE.NormalBlending });
+      group.add(batch);
+      batch.addSprite(0xffffff, 1).scale.setScalar(0.6);
+    } else {
+      const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, blending: THREE.NormalBlending, depthWrite: false }));
+      s.scale.setScalar(0.6);
+      group.add(s);
+    }
+    r.render(scene, cam);
+    return pixels(r);
+  };
+  const plain = draw(false), batch = draw(true);
+  r.forceContextLoss();
+  let max = 0, at = -1;
+  for (let i = 0; i < plain.length; i++) {
+    const d = Math.abs(plain[i] - batch[i]);
+    if (d > max) {
+      max = d;
+      at = i >> 2;
+    }
+  }
+  const blue = (px: Uint8Array) => {
+    let n = 0;
+    for (let i = 0; i < px.length; i += 4) if (px[i + 2] > 200 && px[i] < 50 && px[i + 1] < 50) n++;
+    return n;
+  };
+  assert(blue(plain) > 50, `THREE.Sprite showed ${blue(plain)} blue pixels (test is not meaningful)`);
+  assert(max <= 8, `the batch differs from THREE.Sprite by ${max} at pixel (${at % 64}, ${Math.floor(at / 64)}); blue pixels: sprite ${blue(plain)}, batch ${blue(batch)}`);
+  return `same image as THREE.Sprite (largest difference ${max}), ${blue(batch)} blue pixels`;
+});
+
+await test('SpriteBatch: a second renderer uploading it with its material hidden leaves no stale sprite', () => {
+  const tex = new THREE.DataTexture(new Uint8Array(16 * 4).fill(255), 4, 4);
+  tex.needsUpdate = true;
+  const scene = new THREE.Scene();
+  const batch = new SpriteBatch(tex, null, { blending: THREE.NormalBlending });
+  scene.add(batch);
+  const a = batch.addSprite(0xffffff, 1), b = batch.addSprite(0xffffff, 1);
+  a.scale.setScalar(0.5);
+  b.scale.setScalar(0.5);
+  a.position.set(-1.2, 0, 0);
+  b.position.set(1.2, 0, 0);
+  const one = makeRenderer(64), two = makeRenderer(64);
+  const cam = camera();
+  const hiddenDraw = () => {
+    batch.material.visible = false;
+    two.render(scene, cam);
+    batch.material.visible = true;
+  };
+  one.render(scene, cam);
+  hiddenDraw();
+  // the second renderer takes the first sprite's move with its material hidden (as a CompileBudget may hide it)
+  a.position.set(0, 1.2, 0);
+  hiddenDraw();
+  // then the first renderer draws after the other sprite moved
+  b.position.set(1.2, -0.2, 0);
+  one.render(scene, cam);
+  const px = pixels(one);
+  const red = (x: number, y: number) => px[(y * 64 + x) * 4];
+  const top = red(32, 51), left = red(11, 32);
+  batch.dispose();
+  one.forceContextLoss();
+  two.forceContextLoss();
+  assert(top > 128 && left < 64, `the first renderer drew the moved sprite where it was before (top ${top}, left ${left})`);
+  return `the first renderer drew the sprite the other one uploaded at its new place (top ${top}, left ${left})`;
 });
 
 await test('singlePassGlows: a double-sided additive glow is 1 draw, glass stays 2', () => {
@@ -2769,6 +3539,77 @@ await test('GpuSweeper: something that comes back while its batch is disposed is
   assert(watched.freed === 0, `with watch(): disposed ${watched.freed} resource(s) of a mesh drawn again while it waited`);
   assert(looked.freed === 0, `without watch(): disposed ${looked.freed} resource(s) of a mesh back in the scene while it waited`);
   return `batch of ${watched.pending}: the returning mesh kept its texture and geometry (with watch and without)`;
+});
+
+await test('GpuSweeper: a geometry sharing an attribute with a swept one still draws its changes', () => {
+  const r = makeRenderer();
+  const cam = camera();
+  const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 2 }).watch(r);
+  // two primitives of one glTF mesh: the same position accessor, their own index
+  const plane = new THREE.PlaneGeometry(0.6, 0.6);
+  const pos = plane.attributes.position as THREE.BufferAttribute;
+  // off the centre at first
+  for (let i = 0; i < pos.count; i++) pos.setX(i, pos.getX(i) - 1.2);
+  const shared = (color: number) => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', pos);
+    g.setIndex(plane.index!.clone());
+    return new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color }));
+  };
+  const gone = shared(0xff0000), stays = shared(0x00ff00);
+  const scene = new THREE.Scene();
+  scene.add(gone, stays);
+  let disposed = 0;
+  gone.geometry.addEventListener('dispose', () => disposed++);
+  sweeper.update(scene, 1);
+  r.render(scene, cam);
+  scene.remove(gone);
+  for (let i = 0; i < 12 && disposed === 0; i++) {
+    sweeper.update(scene, 1);
+    r.render(scene, cam);
+  }
+  // the one left moves onto the centre
+  for (let i = 0; i < pos.count; i++) pos.setX(i, pos.getX(i) + 1.2);
+  pos.needsUpdate = true;
+  r.render(scene, cam);
+  const px = pixels(r);
+  const c = ((32 * 64) + 32) * 4;
+  const green = px[c + 1] > 200 && px[c] < 50;
+  sweeper.dispose();
+  r.forceContextLoss();
+  assert(disposed === 1, 'the geometry out of the scene was not swept');
+  assert(green, `the centre pixel is rgb(${px[c]}, ${px[c + 1]}, ${px[c + 2]}): the geometry left draws from the buffer deleted with the swept one`);
+  return 'the swept geometry left the shared position buffer alone; the other one drew its moved vertices';
+});
+
+await test('GpuSweeper: a shadow map’s depth texture is never swept, whatever sweepable says', () => {
+  const r = makeRenderer();
+  r.shadowMap.enabled = true;
+  r.shadowMap.autoUpdate = false;
+  r.shadowMap.needsUpdate = true;
+  const cam = camera();
+  const sweeper = new GpuSweeper({ everySeconds: 1, idleSeconds: 2, sweepable: () => true }).watch(r);
+  const scene = new THREE.Scene();
+  const l = new THREE.DirectionalLight(0xffffff, 1);
+  l.position.set(0, 3, 3);
+  l.castShadow = true;
+  const caster = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.4, 0.4), new THREE.MeshLambertMaterial());
+  caster.castShadow = true;
+  scene.add(l, caster);
+  r.render(scene, cam);
+  const depth = l.shadow.map?.depthTexture ?? null;
+  let disposed = 0;
+  depth?.addEventListener('dispose', () => disposed++);
+  // the static shadow map is drawn once: its depth texture is never seen again
+  for (let i = 0; i < 8; i++) {
+    sweeper.update(scene, 1);
+    r.render(scene, cam);
+  }
+  sweeper.dispose();
+  r.forceContextLoss();
+  assert(depth, 'no depth texture on the shadow map (test is not meaningful)');
+  assert(disposed === 0, 'the shadow map’s depth texture was disposed');
+  return 'the static shadow map kept its depth texture';
 });
 
 await test('guardContextLoss: a compileAsync still compiling when the context is lost resolves', async () => {

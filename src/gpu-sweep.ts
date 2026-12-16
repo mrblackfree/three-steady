@@ -35,9 +35,16 @@ import { ownListeners, slotsOfMaterial, TEXTURE_SLOTS as SLOTS } from './interna
  *
  * Which textures are swept: canvas textures, data textures (except small ones such as bone textures) and textures
  * you mark with `texture.userData.sweep = true`; with `images: true` also image textures (`HTMLImageElement`,
- * `ImageBitmap`), which three uploads again from the decoded image. Render targets and cube textures are never swept.
+ * `ImageBitmap`), which three uploads again from the decoded image. Render targets (their depth textures included) and
+ * cube textures are never swept, whatever `sweepable` says.
  * A geometry or texture with `userData.keep = true` is never disposed; use it for anything whose CPU copy you freed
  * after upload (an attribute's `onUpload` that drops its array, a closed `ImageBitmap`): three could not upload it again.
+ *
+ * An attribute or index that another geometry the sweeper tracks holds too (a glTF accessor or interleaved buffer two
+ * primitives share) stays on the GPU when one of them is disposed: three would delete the buffer the other one's
+ * vertex array still points at. It goes with the last of them, so one that a geometry of the batch coming back (or
+ * kept) holds stays. Holders are counted when a batch is found (a look through what is tracked, spread over updates
+ * like the rest), so a geometry first drawn after that is not taken into account.
  */
 
 export interface GpuSweeperOptions {
@@ -99,6 +106,10 @@ type Holder = THREE.Object3D & {
 
 /** Objects looked at per update while a look through the scene is under way. */
 const LOOK_PER_UPDATE = 1000;
+/** three's empty `onBeforeRender`s: an object or material with its own may set a texture for its draw only. */
+const OBJECT_BEFORE = THREE.Object3D.prototype.onBeforeRender;
+const OBJECT_AFTER = THREE.Object3D.prototype.onAfterRender;
+const MATERIAL_BEFORE = (THREE.Material.prototype as { onBeforeRender?: unknown }).onBeforeRender;
 
 /* ---- upload tracking: one hook on EventDispatcher, shared by every watching sweeper ---- */
 
@@ -175,6 +186,23 @@ export class GpuSweeper {
   private queuedTextures = 0;
   /** True while a draw is read: only textures waiting in the batch count (the rest is for the looks). */
   private onlyQueued = false;
+  /** Per material, the pass (render or update) it was last read in for a draw. */
+  private drawnRead = new WeakMap<THREE.Material, number>();
+  /** Counts watched renders and updates: a material is read once per pass for draws. */
+  private pass = 0;
+  /** The end of a periodic look: what is left to go through in `seen` (a few per update). */
+  private expiring: Iterator<[Resource, number]> | null = null;
+  /** GPU buffers (an attribute, an interleaved attribute's buffer, an index) of the geometries in the waiting batch. */
+  private readonly queuedBuffers = new Set<object>();
+  /**
+   * Of those, how many tracked geometries (in the batch or not) hold each: a buffer goes with the last of them, and one a
+   * geometry of the batch that comes back (or is kept) holds stays.
+   */
+  private readonly bufferHolders = new Map<object, number>();
+  /** After a periodic look found geometries: what is left to go through in `seen` for buffers they share. */
+  private sharing: Iterator<Resource> | null = null;
+  /** Where the look under way is: 0 the walk through the scene, 1 the tracked resources, 2 their shared buffers. */
+  private phase = 0;
 
   constructor(options: GpuSweeperOptions = {}) {
     this.every = options.everySeconds ?? 6;
@@ -207,6 +235,7 @@ export class GpuSweeper {
     w.wrapped = function (this: THREE.WebGLRenderer, scene: THREE.Object3D, camera: THREE.Camera) {
       if (!w.live) return render.call(this, scene, camera);
       if (self.drawn.size < 64) self.drawn.add(scene);
+      self.pass++;
       const was = drawing;
       drawing = self;
       try {
@@ -276,7 +305,9 @@ export class GpuSweeper {
   }
 
   private owns(t: THREE.Texture): boolean {
+    // a render target's texture, or its depth texture (three sets `renderTarget` on it, not `isRenderTargetTexture`)
     if ((t as { isRenderTargetTexture?: boolean }).isRenderTargetTexture || (t as THREE.CubeTexture).isCubeTexture) return false;
+    if ((t as THREE.DepthTexture).isDepthTexture || (t as { renderTarget?: unknown }).renderTarget) return false;
     if (this.sweepable) return this.sweepable(t);
     if ((t.userData as { sweep?: boolean } | undefined)?.sweep) return true;
     if ((t as THREE.DataTexture).isDataTexture || (t as THREE.CanvasTexture).isCanvasTexture) return true;
@@ -288,6 +319,7 @@ export class GpuSweeper {
     return typeof HTMLImageElement !== 'undefined' && img instanceof HTMLImageElement;
   }
 
+  /** Three's own mesh (the background's): never swept. */
   private pin(r: Resource) {
     this.pinned.add(r);
     this.seen.delete(r);
@@ -299,11 +331,60 @@ export class GpuSweeper {
     this.seen.set(r, this.clock);
   }
 
+  /** Disposes a geometry, leaving on the GPU the buffers another tracked geometry holds too. */
+  private disposeGeometry(g: THREE.BufferGeometry) {
+    const holders = this.bufferHolders;
+    if (!holders.size) {
+      g.dispose();
+      return;
+    }
+    const b = distinctBuffers(g);
+    let shared: object[] | null = null;
+    for (let i = 0; i < b.length; i++) {
+      const n = holders.get(b[i]);
+      if (n === undefined) continue;
+      if (n > 1) {
+        holders.set(b[i], n - 1);
+        (shared ??= []).push(b[i]);
+      } else holders.delete(b[i]);
+    }
+    if (!shared) {
+      g.dispose();
+      return;
+    }
+    const all = g.attributes, index = g.index;
+    let left: typeof all | null = null;
+    for (const name in all) {
+      if (shared.includes(bufferOf(all[name]))) {
+        if (!left) {
+          left = {};
+          for (const k in all) left[k] = all[k];
+        }
+        delete left[name];
+      }
+    }
+    const keepIndex = index !== null && shared.includes(index);
+    if (!left && !keepIndex) {
+      g.dispose();
+      return;
+    }
+    // three deletes the buffers of the attributes and index the geometry has when it is disposed
+    if (left) g.attributes = left;
+    if (keepIndex) g.index = null;
+    try {
+      g.dispose();
+    } finally {
+      g.attributes = all;
+      g.index = index;
+    }
+  }
+
   /** Starts a look through `scene`, the other scenes drawn since the last one and `extra` (done over the next updates by {@link step}). */
   private begin(scene: THREE.Object3D, extra: Iterable<THREE.Object3D> | undefined, expire: boolean) {
     this.noted = this.clock;
     this.expire = expire;
     this.looking = true;
+    this.phase = 0;
     this.mats.clear();
     const s = this.stack;
     s.length = 0;
@@ -313,28 +394,81 @@ export class GpuSweeper {
     s.push(scene);
   }
 
-  /** Looks at up to LOOK_PER_UPDATE more objects; at the end of a periodic look, queues what has been unseen for idleSeconds. */
+  /**
+   * Looks at up to LOOK_PER_UPDATE more objects; at the end of a periodic look, goes through what is tracked (as many
+   * a update) and queues what has been unseen for idleSeconds.
+   */
   private step() {
     const s = this.stack;
-    for (let n = LOOK_PER_UPDATE; n > 0 && s.length; n--) {
+    let n = LOOK_PER_UPDATE;
+    for (; n > 0 && s.length; n--) {
       const o = s.pop()!;
       this.seeObject(o as Holder);
       const c = o.children;
       for (let i = c.length - 1; i >= 0; i--) s.push(c[i]);
     }
     if (s.length) return;
-    this.looking = false;
-    this.mats.clear();
-    if (!this.expire) return;
-    // unseen since before the look began (it can take several updates: what it saw at its start is in use)
-    for (const [r, at] of this.seen) {
-      if (at < this.noted && this.noted - at >= this.idle && !this.queued.has(r)) {
-        this.queued.set(r, at);
-        this.queue.push(r);
-        this.queueTick.push(this.ticks);
-        if ((r as THREE.Texture).isTexture) this.queuedTextures++;
+    // the walk is over: at the end of a periodic look, go through what is tracked (once)
+    if (this.expire && this.phase === 0) {
+      this.phase = 1;
+      this.mats.clear();
+      this.expiring = this.seen.entries();
+      // (nothing is disposed while a look runs) the batch's buffers are found again from what still waits, so those of
+      // entries that are gone are let go of
+      const q = this.queue, qb = this.queuedBuffers;
+      qb.clear();
+      this.bufferHolders.clear();
+      for (let i = this.head; i < q.length; i++) {
+        const r = q[i];
+        if (r && (r as THREE.BufferGeometry).isBufferGeometry) addBuffers(r as THREE.BufferGeometry, qb);
       }
     }
+    const it = this.expiring;
+    if (it) {
+      // unseen since before the look began (it can take several updates: what it saw at its start is in use); a
+      // Map iterator goes on past entries deleted or added meanwhile
+      for (; n > 0; n--) {
+        const e = it.next();
+        if (e.done) {
+          this.expiring = null;
+          break;
+        }
+        const [r, at] = e.value;
+        if (at < this.noted && this.noted - at >= this.idle && !this.queued.has(r)) {
+          this.queued.set(r, at);
+          this.queue.push(r);
+          this.queueTick.push(this.ticks);
+          if ((r as THREE.Texture).isTexture) this.queuedTextures++;
+          else addBuffers(r as THREE.BufferGeometry, this.queuedBuffers);
+        }
+      }
+      if (this.expiring) return;
+      // then the buffers of the batch that a geometry staying holds too (looked for only when there is a batch)
+      if (this.queuedBuffers.size) {
+        this.phase = 2;
+        this.bufferHolders.clear();
+        this.sharing = this.seen.keys();
+      }
+    }
+    const sh = this.sharing;
+    if (sh) {
+      const q = this.queuedBuffers, holders = this.bufferHolders;
+      for (; n > 0; n--) {
+        const e = sh.next();
+        if (e.done) {
+          this.sharing = null;
+          break;
+        }
+        const g = e.value as THREE.BufferGeometry;
+        if (!g.isBufferGeometry) continue;
+        // each buffer once per geometry (an interleaved buffer serves several of its attributes)
+        const b = distinctBuffers(g);
+        for (let i = 0; i < b.length; i++) if (q.has(b[i])) holders.set(b[i], (holders.get(b[i]) ?? 0) + 1);
+      }
+      if (this.sharing) return;
+    }
+    this.looking = false;
+    this.mats.clear();
   }
 
   private seeObject(x: Holder) {
@@ -383,14 +517,22 @@ export class GpuSweeper {
   }
 
   /**
-   * A draw while textures wait in the batch: those its material and the object hold are in use. Read at every draw,
-   * since a material's textures can change between two draws of it (a uniform set in onBeforeRender).
+   * A draw while textures wait in the batch: those its material and the object hold are in use. A material is read at
+   * its first draw in a render; at every draw when the object or the material has an `onBeforeRender` of its own,
+   * which can set a texture for that draw only.
    */
   private seeDrawn(o: Holder, m: THREE.Material) {
     if (!this.queuedTextures) return;
     this.onlyQueued = true;
     try {
-      this.scanMaterial(m, slotsOfMaterial(m));
+      // read once per render, unless callbacks of the object or material may set its textures around this draw: then
+      // at this draw, and at the next one again (an onAfterRender may put back another texture for it)
+      const own = o.onBeforeRender !== OBJECT_BEFORE || o.onAfterRender !== OBJECT_AFTER || m.onBeforeRender !== MATERIAL_BEFORE;
+      if (own || this.drawnRead.get(m) !== this.pass) {
+        if (own) this.drawnRead.delete(m);
+        else this.drawnRead.set(m, this.pass);
+        this.scanMaterial(m, slotsOfMaterial(m));
+      }
       if (o.skeleton) this.seeTexture(o.skeleton.boneTexture);
       if (o.isInstancedMesh) this.seeTexture(o.morphTexture);
       if (o.isBatchedMesh) {
@@ -436,6 +578,7 @@ export class GpuSweeper {
   update(scene: THREE.Object3D, deltaSeconds: number, extra?: Iterable<THREE.Object3D> | (() => Iterable<THREE.Object3D>)): void {
     this.clock += deltaSeconds;
     this.ticks++;
+    this.pass++;
     if (!this.looking) {
       if (this.clock >= this.next) {
         this.next = this.clock + this.every;
@@ -469,7 +612,8 @@ export class GpuSweeper {
       this.seen.delete(r);
       r.removeEventListener('dispose', this.forget as never);
       if ((r.userData as { keep?: boolean } | undefined)?.keep) continue;
-      r.dispose();
+      if ((r as THREE.BufferGeometry).isBufferGeometry) this.disposeGeometry(r as THREE.BufferGeometry);
+      else r.dispose();
       this.disposed++;
       budget--;
     }
@@ -477,6 +621,8 @@ export class GpuSweeper {
       q.length = 0;
       ticks.length = 0;
       this.head = 0;
+      this.queuedBuffers.clear();
+      this.bufferHolders.clear();
     } else if (this.head >= 1024 && this.head * 2 >= q.length) {
       q.splice(0, this.head);
       ticks.splice(0, this.head);
@@ -511,7 +657,36 @@ export class GpuSweeper {
     this.queuedTextures = 0;
     this.stack.length = 0;
     this.looking = false;
+    this.expiring = null;
+    this.sharing = null;
+    this.drawnRead = new WeakMap();
+    this.queuedBuffers.clear();
+    this.bufferHolders.clear();
   }
+}
+
+/** The object three keys an attribute's GPU buffer on: an interleaved attribute's buffer, or the attribute. */
+function bufferOf(a: THREE.BufferAttribute | THREE.InterleavedBufferAttribute): object {
+  return (a as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute ? (a as THREE.InterleavedBufferAttribute).data : a;
+}
+
+/** The GPU buffers of a geometry's attributes and index, each once (a scratch array, valid until the next call). */
+function distinctBuffers(g: THREE.BufferGeometry): object[] {
+  const b = scratchBuffers;
+  b.length = 0;
+  for (const name in g.attributes) {
+    const x = bufferOf(g.attributes[name]);
+    if (!b.includes(x)) b.push(x);
+  }
+  if (g.index && !b.includes(g.index)) b.push(g.index);
+  return b;
+}
+const scratchBuffers: object[] = [];
+
+/** Adds the GPU buffers of a geometry's attributes and index to `to`. */
+function addBuffers(g: THREE.BufferGeometry, to: Set<object>) {
+  for (const name in g.attributes) to.add(bufferOf(g.attributes[name]));
+  if (g.index) to.add(g.index);
 }
 
 /** A data texture under 64 × 64 (a skeleton's bone texture): rebuilt every frame by whoever draws it. */

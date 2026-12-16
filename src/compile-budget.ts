@@ -29,7 +29,9 @@ import { listenerOnAll, ownListeners, recordDisposeListeners, TEXTURE_SLOTS } fr
  * `uploadBytesPerFrame` a frame (a single one larger than that goes alone, as the frame's first upload). A material's
  * turn brings its new textures within the same limit; when they are more than that together, they are uploaded one at a
  * time first (`renderer.initTexture`), and the material waits until the last of them. An object whose geometry must
- * wait is hidden by its layers (three uploads an object's buffers before it looks at its material). A texture three did
+ * wait is hidden by its layers (three uploads an object's buffers before it looks at its material). A shadow caster out
+ * of view that the shadow pass will draw counts too, with the `map`, `alphaMap` and `displacementMap` its shadow takes;
+ * one held back casts no shadow until its turn, and waits like an object in view. A texture three did
  * not upload for a material after all (a slot its program does not sample) is not counted again for that material.
  *
  * The renders of one frame share its allowance: those in one task (one `requestAnimationFrame` callback drawing the
@@ -110,6 +112,8 @@ type Item = THREE.Object3D & {
   isBatchedMesh?: boolean;
   instanceMatrix?: unknown;
   instanceColor?: unknown;
+  castShadow?: boolean;
+  receiveShadow?: boolean;
   morphTexture?: unknown;
   _colorsTexture?: unknown;
 };
@@ -124,6 +128,9 @@ type Light = THREE.Object3D & {
   isPointLight?: boolean;
   isHemisphereLight?: boolean;
   map?: unknown;
+  shadow?: THREE.LightShadow & { autoUpdate?: boolean; needsUpdate?: boolean; getViewportCount?: () => number; getFrustum?: (i?: number) => THREE.Frustum };
+  target?: THREE.Object3D;
+  distance?: number;
 };
 type Mat = THREE.Material & {
   fog?: boolean;
@@ -147,6 +154,8 @@ function inView(o: Item, f: THREE.Frustum | THREE.FrustumArray): boolean {
   return o.isSprite ? f.intersectsSprite(o as unknown as THREE.Sprite) : f.intersectsObject(o);
 }
 
+/** three r187+ draws shadows of objects on a shadow camera's own layers, when it has any but layer 0. */
+const SHADOW_LAYERS = parseInt(THREE.REVISION, 10) >= 187;
 /** three r187+ culls for an ArrayCamera with each of its cameras' frustums. */
 const ARRAY_FRUSTUMS = parseInt(THREE.REVISION, 10) >= 187 && typeof (THREE as { FrustumArray?: unknown }).FrustumArray === 'function';
 
@@ -324,6 +333,25 @@ class View {
     return inView(o, this.cull);
   }
 
+  /** Brings an object's world matrix up to this frame, when the scene updates them in render(). */
+  world(o: THREE.Object3D) {
+    if (this.matrices) this.updateWorld(o);
+  }
+
+  /**
+   * Whether three's shadow pass, with these shadow frustums, draws `o` (a caster, or a receiver under VSM). A frustum's
+   * layers, when given, are its shadow camera's own (the object passed the camera's already).
+   */
+  inShadow(o: Item, frustums: readonly THREE.Frustum[], layers: readonly (THREE.Layers | null)[]): boolean {
+    if (this.matrices && o.frustumCulled) this.updateWorld(o);
+    for (let k = 0; k < frustums.length; k++) {
+      const l = layers[k];
+      if (l && !o.layers.test(l)) continue;
+      if (inView(o, frustums[k])) return true;
+    }
+    return false;
+  }
+
   /** Lets go of the frame's objects (nothing of a scene is held between frames). */
   release() {
     this.current.clear();
@@ -418,6 +446,8 @@ interface Ctx {
    */
   undrawn: WeakSet<object>;
   looseUndrawn: WeakSet<object>;
+  /** Let through for the shadow pass only and not uploaded (three's shadow test differed): not counted for it again this run. */
+  shadowSkip: WeakSet<object>;
   /** three's dispose listener on the InstancedMeshes this context uploads, once learned. */
   instanceHandler: unknown;
   /** Instance buffers known to be on the GPU in this context (a colour buffer added later is new). */
@@ -434,6 +464,7 @@ const newCtx = (): Ctx => ({
   refused: new WeakMap(),
   undrawn: new WeakSet(),
   looseUndrawn: new WeakSet(),
+  shadowSkip: new WeakSet(),
   instanceHandler: null,
   instanceAttrs: new WeakSet(),
 });
@@ -465,6 +496,33 @@ function hasForeignListener(o: object): boolean {
 }
 const instanceBytes = (o: Item) => byteLength(o.instanceMatrix) + byteLength(o.instanceColor);
 const isInstanced = (o: object) => (o as Item).isInstancedMesh === true;
+/** The texture slots three's shadow pass copies from a caster's material onto its depth material. */
+const SHADOW_SLOTS = ['map', 'alphaMap', 'displacementMap'] as const;
+
+/** Sets `f` to the box of half-size `r` around `c`: what a point light's six shadow faces cover together. */
+function boxFrustum(f: THREE.Frustum, c: THREE.Vector3, r: number): THREE.Frustum {
+  const [a, b, d, e, g, h] = f.planes;
+  a.normal.set(1, 0, 0);
+  a.constant = r - c.x;
+  b.normal.set(-1, 0, 0);
+  b.constant = r + c.x;
+  d.normal.set(0, 1, 0);
+  d.constant = r - c.y;
+  e.normal.set(0, -1, 0);
+  e.constant = r + c.y;
+  g.normal.set(0, 0, 1);
+  g.constant = r - c.z;
+  h.normal.set(0, 0, -1);
+  h.constant = r + c.z;
+  return f;
+}
+
+/** Whether `o` hangs in `root`'s tree (the scene's update in render() reaches it). */
+function inTree(o: THREE.Object3D, root: THREE.Object3D): boolean {
+  let p: THREE.Object3D | null = o;
+  while (p.parent) p = p.parent;
+  return p === root;
+}
 /** Turns a material may have without getting its program; then it is let be (three draws it when it draws it). */
 const MAX_TRIES = 3;
 /** A scene not drawn for this long (ms) no longer keeps a stopping budget running. */
@@ -557,6 +615,24 @@ export class CompileBudget {
   /** Whether this render's view was loose (WebXR), and three's render count at its start (renders inside it count too). */
   private loose = false;
   private renders = 0;
+  /** Shadow-casting lights this render, the frustums three's shadow pass will cull with, and a pool of them. */
+  private readonly shadowLights: Light[] = [];
+  private readonly shadowFrustums: THREE.Frustum[] = [];
+  private readonly shadowLayers: (THREE.Layers | null)[] = [];
+  private readonly frustumPool: THREE.Frustum[] = [];
+  private readonly lightPos = new THREE.Vector3();
+  private vsm = false;
+  /** Geometries, meshes and textures let through only for the shadow pass (one three did not upload is not counted again this run). */
+  private readonly shadowLet = new Set<object>();
+  private readonly shadowTex: THREE.Texture[] = [];
+  private readonly shadowTexLet: THREE.Texture[] = [];
+  /** The material each texture in `shadowTexLet` was let through for (a material hidden later in the frame draws no shadow). */
+  private readonly shadowTexMat: THREE.Material[] = [];
+  private readonly shadowTexMats: THREE.Material[] = [];
+  /** Geometries let through this frame for an object in view (the others went for the shadow pass only). */
+  private readonly viewLet = new Set<object>();
+  /** Per material this frame: whether a texture the shadow pass takes from it is not on the GPU yet. */
+  private readonly shadowNew = new Map<THREE.Material, boolean>();
   /** Lit materials drawn this frame, read after it for the scene's light-state version; and the frame's lights hash. */
   private readonly litSamples: THREE.Material[] = [];
   private sampleHash = 0;
@@ -589,7 +665,10 @@ export class CompileBudget {
   private readonly visit = (o: THREE.Object3D) => {
     const x = o as Item & Light;
     if (x.isLight) {
-      if (o.layers.test(this.view.layers!)) countLight(this.lights, x);
+      if (o.layers.test(this.view.layers!)) {
+        countLight(this.lights, x);
+        if (x.castShadow && x.shadow) this.shadowLights.push(x);
+      }
       return;
     }
     if (!this.view.admit(x)) return;
@@ -618,7 +697,7 @@ export class CompileBudget {
     this.ending = false;
   }
 
-  /** Stops limiting once everything waiting in view, in every scene drawn lately, has had its turn (never all the rest in one frame). */
+  /** Stops limiting once everything waiting in view (or held back from a shadow), in every scene drawn lately, has had its turn (never all the rest in one frame). */
   stop(): void {
     if (this.on) this.ending = true;
   }
@@ -628,7 +707,7 @@ export class CompileBudget {
     return this.on;
   }
 
-  /** Materials and objects in view still waiting for a frame, in the scenes drawn lately (0 when none, or when not running). */
+  /** Materials and objects in view, and shadow casters held back for their upload, still waiting for a frame, in the scenes drawn lately (0 when none, or when not running). */
   get waiting(): number {
     if (!this.on) return 0;
     const now = performance.now();
@@ -686,42 +765,17 @@ export class CompileBudget {
       this.limit = this.uploadBytes < Infinity;
 
       // 1. geometries going to the GPU for the first time (three uploads them before it looks at the material)
-      //    and an InstancedMesh's own buffers (matrices, colours), which go with its geometry or on their own
+      //    and an InstancedMesh's own buffers (matrices, colours), which go with its geometry or on their own; for a
+      //    shadow caster out of view that the shadow pass draws, also the textures its depth material takes
       if (this.limit) {
+        const shadows = this.shadowPass(renderer, scene, camera);
         for (let i = 0; i < this.objs.length; i++) {
           const o = this.objs[i], g = o.geometry;
           const gNew = !!g && !this.isUploaded(g) && !this.undrawn(g);
           const iBytes = o.isInstancedMesh === true ? this.instanceBytesNow(o) : 0;
-          if ((!gNew && iBytes === 0) || !this.inView(i)) continue;
-          const ok = gNew ? this.geometryOk.get(g!) : true;
-          // its geometry waits (alone over the limit)
-          let go = ok !== false;
-          const pay = gNew && ok === undefined;
-          if (go) {
-            const n = iBytes + (pay ? geometryBytes(g!) : 0);
-            // (a geometry already let through this frame costs nothing more, even past a first upload over the limit)
-            go = n === 0 || !this.uploaded || n <= this.bytes;
-            if (go) {
-              this.bytes -= n;
-              this.uploaded = true;
-            }
-            // a geometry over the limit waits for all its objects; one held back by its instance buffers, for this object only
-            if (pay && (go || iBytes === 0)) this.geometryOk.set(g!, go);
-          }
-          if (go) {
-            if (gNew) {
-              this.geometryObj.push(i);
-              this.geometryLet.push(g!);
-            }
-            if (iBytes) {
-              this.instanceObj.push(i);
-              this.expectInstances = true;
-            }
-          } else {
-            this.hideObject(o);
-            this.vis[i] = 2;
-            waiting++;
-          }
+          // nothing new of its own: only a shadow caster out of view may bring its material's textures to the shadow pass
+          if (!gNew && iBytes === 0 && (!shadows || !this.casts(o) || !this.shadowTexturesNew(o))) continue;
+          if (!this.uploadTurn(i, gNew, iBytes, shadows)) waiting++;
         }
       }
 
@@ -807,8 +861,26 @@ export class CompileBudget {
         this.drawnMat.push(m);
         this.drawnKey.push(this.grantKey[j]);
       }
-      for (let j = 0; j < this.geometryObj.length; j++) if (!this.hiddenSet.has(this.objs[this.geometryObj[j]])) this.letThrough.push(this.geometryLet[j]);
-      for (const i of this.instanceObj) if (!this.hiddenSet.has(this.objs[i])) this.instancesLet.push(this.objs[i]);
+      for (let j = 0; j < this.geometryObj.length; j++) {
+        const i = this.geometryObj[j], g = this.geometryLet[j];
+        if (this.hiddenSet.has(this.objs[i])) continue;
+        this.letThrough.push(g);
+        if (this.vis[i] === 1) this.viewLet.add(g);
+      }
+      // let through for the shadow pass only (no object in view drawn with it)
+      for (const g of this.letThrough) if (!this.viewLet.has(g)) this.shadowLet.add(g);
+      for (const i of this.instanceObj) {
+        const o = this.objs[i];
+        if (this.hiddenSet.has(o)) continue;
+        this.instancesLet.push(o);
+        if (this.vis[i] !== 1) this.shadowLet.add(o);
+      }
+      // a texture let through for a material hidden since (its turn did not come) is not drawn into the shadow
+      for (let k = this.shadowTexLet.length - 1; k >= 0; k--) {
+        if (this.shadowTexMat[k].visible) continue;
+        this.shadowTexLet.splice(k, 1);
+        this.shadowTexMat.splice(k, 1);
+      }
       if (!this.instancesLet.length) this.expectInstances = false;
       this.sampleLights(st);
     } catch {
@@ -822,6 +894,9 @@ export class CompileBudget {
       this.instancesLet.length = 0;
       this.litSamples.length = 0;
       this.expectInstances = false;
+      this.shadowLet.clear();
+      this.shadowTexLet.length = 0;
+      this.shadowTexMat.length = 0;
       waiting = 0;
     }
     this.clearFrame();
@@ -1150,6 +1225,199 @@ export class CompileBudget {
     return hasForeignListener(g);
   }
 
+  /**
+   * Whether three's shadow pass runs in this render, and if so the frustums it will cull with: each shadow-casting
+   * light's, from its shadow camera brought up to this frame as three does it (it does the same again in the render),
+   * a box around a point light. False in WebXR (everything counts as in view there anyway).
+   */
+  private shadowPass(renderer: THREE.WebGLRenderer, scene: THREE.Object3D, camera: THREE.Camera): boolean {
+    const sm = renderer.shadowMap as THREE.WebGLShadowMap & { needsUpdate?: boolean };
+    if (this.loose || !this.shadowLights.length || !sm?.enabled || (sm.autoUpdate === false && sm.needsUpdate !== true)) return false;
+    this.vsm = sm.type === THREE.VSMShadowMap;
+    let k = 0;
+    const take = () => this.frustumPool[k] ?? (this.frustumPool[k] = new THREE.Frustum());
+    for (const light of this.shadowLights) {
+      const shadow = light.shadow!;
+      if (shadow.autoUpdate === false && shadow.needsUpdate !== true) continue;
+      const point = (light as { isPointLight?: boolean }).isPointLight === true;
+      // three draws no VSM shadow for a point light
+      if (point && this.vsm) continue;
+      // r187+: the shadow camera's own layers, when it has any but layer 0
+      const layers = SHADOW_LAYERS && (shadow.camera.layers.mask & 0xfffffffe) !== 0 ? shadow.camera.layers : null;
+      try {
+        this.view.world(light);
+        // three sets a new shadow map's camera projection up when it makes the map (bounds set without it work there)
+        if (!shadow.map) (shadow.camera as THREE.OrthographicCamera).updateProjectionMatrix?.();
+        if (point) {
+          this.lightPos.setFromMatrixPosition(light.matrixWorld);
+          const far = light.distance || (shadow.camera as THREE.PerspectiveCamera).far;
+          this.shadowFrustums.push(boxFrustum(take(), this.lightPos, far));
+          this.shadowLayers.push(layers);
+          k++;
+          continue;
+        }
+        // its target moves with the scene's update only if it hangs in the scene (three reads its matrix as it is)
+        const t = light.target;
+        if (t && t.parent && inTree(t, scene)) this.view.world(t);
+        (shadow.updateMatrices as (l: THREE.Light, c?: THREE.Camera) => void).call(shadow, light as unknown as THREE.Light, camera);
+        const n = shadow.getViewportCount?.() ?? 1;
+        for (let face = 0; face < n; face++) {
+          const f = shadow.getFrustum?.(face);
+          if (!f) continue;
+          this.shadowFrustums.push(take().copy(f));
+          this.shadowLayers.push(layers);
+          k++;
+        }
+      } catch {
+        // a shadow it cannot follow: its casters out of view are left to three, as before
+      }
+    }
+    return this.shadowFrustums.length > 0;
+  }
+
+  /** Whether three's shadow pass draws `o` at all (a mesh, line or points casting, or receiving under VSM). */
+  private casts(o: Item): boolean {
+    return !!(o.isMesh || o.isLine || o.isPoints) && (o.castShadow === true || (this.vsm && o.receiveShadow === true));
+  }
+
+  /**
+   * The upload turn of object `i`, with something new to go to the GPU when three draws it (its geometry, its instance
+   * buffers) or when its shadow is drawn (also its depth material's textures). False when it is held back.
+   */
+  private uploadTurn(i: number, gNew: boolean, iBytes: number, shadows: boolean): boolean {
+    const o = this.objs[i], g = o.geometry;
+    let tBytes = 0;
+    if (!this.inView(i)) {
+      // out of view: only what the shadow pass brings, less what it was let through for and did not take this run
+      if (!shadows || !this.casts(o) || !this.view.inShadow(o, this.shadowFrustums, this.shadowLayers)) return true;
+      const skip = this.c.shadowSkip;
+      if (gNew && skip.has(g!)) gNew = false;
+      if (iBytes && skip.has(o)) iBytes = 0;
+      if (this.shadowTexturesNew(o)) tBytes = this.shadowTextureBytes(o);
+      if (!gNew && iBytes === 0 && tBytes === 0) return true;
+      // a set of textures over what is left goes ahead of the object, as many a frame as fit
+      if (tBytes && (gNew || iBytes || this.shadowTex.length > 1) && iBytes + tBytes + (gNew && this.geometryOk.get(g!) === undefined ? geometryBytes(g!) : 0) > this.bytes) {
+        this.texturesAhead();
+        this.hideObject(o);
+        this.vis[i] = 2;
+        return false;
+      }
+    } else if (!gNew && iBytes === 0) return true;
+    const ok = gNew ? this.geometryOk.get(g!) : true;
+    // its geometry waits (alone over the limit)
+    let go = ok !== false;
+    const pay = gNew && ok === undefined;
+    if (go) {
+      const n = iBytes + tBytes + (pay ? geometryBytes(g!) : 0);
+      // (a geometry already let through this frame costs nothing more, even past a first upload over the limit)
+      go = n === 0 || !this.uploaded || n <= this.bytes;
+      if (go) {
+        this.bytes -= n;
+        this.uploaded = true;
+      }
+      // a geometry over the limit waits for all its objects; one held back by its instance buffers or textures, for this object only
+      if (pay && (go || (iBytes === 0 && tBytes === 0))) this.geometryOk.set(g!, go);
+    }
+    if (!go) {
+      this.hideObject(o);
+      this.vis[i] = 2;
+      return false;
+    }
+    if (gNew) {
+      this.geometryObj.push(i);
+      this.geometryLet.push(g!);
+    }
+    if (iBytes) {
+      this.instanceObj.push(i);
+      this.expectInstances = true;
+    }
+    if (tBytes) {
+      for (let k = 0; k < this.shadowTex.length; k++) {
+        this.textureOk.set(this.shadowTex[k], true);
+        this.shadowTexLet.push(this.shadowTex[k]);
+        this.shadowTexMat.push(this.shadowTexMats[k]);
+      }
+    }
+    return true;
+  }
+
+  /** Uploads the textures in `shadowTex` ahead of their object with `initTexture`, as many as fit (the frame's first always). */
+  private texturesAhead() {
+    const r = this.renderer as (THREE.WebGLRenderer & { initTexture?: (t: THREE.Texture) => void }) | null;
+    if (typeof r?.initTexture !== 'function') return;
+    for (const t of this.shadowTex) {
+      const b = firstUploadBytes(this.props!, t);
+      if (this.uploaded && b > this.bytes) continue;
+      try {
+        r.initTexture(t);
+      } catch {
+        // (thrown: not counted again until it changes)
+      }
+      if (this.props!.get(t).__webglInit === undefined) {
+        this.c.refused.set(t, t.version);
+        continue;
+      }
+      this.textureOk.set(t, true);
+      this.bytes -= b;
+      this.uploaded = true;
+    }
+  }
+
+  /** Whether a shown material of `o` has a texture for the shadow pass that is not on the GPU yet (once per material and frame). */
+  private shadowTexturesNew(o: Item): boolean {
+    const mat = o.material;
+    if (!Array.isArray(mat)) return !!mat && mat.visible && this.shadowNewOf(mat);
+    let any = false;
+    eachMaterial(o, (_o, m) => {
+      if (!any && m && m.visible && this.shadowNewOf(m)) any = true;
+    });
+    return any;
+  }
+
+  private shadowNewOf(m: THREE.Material): boolean {
+    let n = this.shadowNew.get(m);
+    if (n === undefined) {
+      const slots = m as unknown as Record<string, unknown>;
+      n = this.shadowTextureNew(slots.map) || this.shadowTextureNew(slots.alphaMap) || this.shadowTextureNew(slots.displacementMap);
+      this.shadowNew.set(m, n);
+    }
+    return n;
+  }
+
+  /** A texture the shadow pass would upload: not on the GPU, not refused, not let through for it already this run. */
+  private shadowTextureNew(t: unknown): boolean {
+    const x = t as THREE.Texture | null | undefined;
+    if (!x || !x.isTexture || this.c.shadowSkip.has(x) || this.c.refused.get(x) === x.version) return false;
+    return firstUploadBytes(this.props!, x) > 0;
+  }
+
+  /** New textures the shadow pass takes from `o`'s shown materials (in `shadowTex`, with their materials), and their bytes; textures decided this frame cost nothing. */
+  private shadowTextureBytes(o: Item): number {
+    this.shadowTex.length = 0;
+    this.shadowTexMats.length = 0;
+    this.shadowBytes = 0;
+    const mat = o.material;
+    if (!Array.isArray(mat)) {
+      if (mat) this.addShadowTextures(mat);
+    } else eachMaterial(o, this.addShadowTexturesOf);
+    return this.shadowBytes;
+  }
+  private shadowBytes = 0;
+  private readonly addShadowTexturesOf = (_o: Item, m: THREE.Material | undefined) => {
+    if (m) this.addShadowTextures(m);
+  };
+  private addShadowTextures(m: THREE.Material) {
+    if (!m.visible || !this.shadowNewOf(m)) return;
+    const slots = m as unknown as Record<string, unknown>;
+    for (const k of SHADOW_SLOTS) {
+      const t = slots[k] as THREE.Texture | null | undefined;
+      if (!this.shadowTextureNew(t) || this.textureOk.has(t!) || this.shadowTex.includes(t!)) continue;
+      this.shadowTex.push(t!);
+      this.shadowTexMats.push(m);
+      this.shadowBytes += firstUploadBytes(this.props!, t);
+    }
+  }
+
   /** Whether a geometry or InstancedMesh let through earlier and not drawn is still not counted. */
   private undrawn(x: object): boolean {
     return this.c.undrawn.has(x) || this.c.looseUndrawn.has(x);
@@ -1261,6 +1529,7 @@ export class CompileBudget {
       c.run = this.run;
       c.tries = new WeakMap();
       c.looseUndrawn = new WeakSet();
+      c.shadowSkip = new WeakSet();
     }
     return c;
   }
@@ -1325,10 +1594,13 @@ export class CompileBudget {
           w.set(t, t.version);
         }
         const undrawn = this.loose ? this.c.looseUndrawn : this.c.undrawn;
-        for (const g of this.letThrough) if (!this.isUploaded(g)) undrawn.add(g);
+        // let through for the shadow pass only and not taken: not counted for it again this run (still counted in view)
+        const skip = this.c.shadowSkip;
+        for (const g of this.letThrough) if (!this.isUploaded(g)) (this.shadowLet.has(g) ? skip : undrawn).add(g);
+        for (const t of this.shadowTexLet) if (props.get(t).__webglInit === undefined) skip.add(t);
         for (const o of this.instancesLet) {
           if (!this.instancesUploaded(o)) {
-            undrawn.add(o);
+            (this.shadowLet.has(o) ? skip : undrawn).add(o);
             continue;
           }
           this.c.instanceAttrs.add(o.instanceMatrix as object);
@@ -1346,6 +1618,9 @@ export class CompileBudget {
       this.instancesLet.length = 0;
       this.litSamples.length = 0;
       this.sampleScene = null;
+      this.shadowLet.clear();
+      this.shadowTexLet.length = 0;
+      this.shadowTexMat.length = 0;
       this.grantedKeys.clear();
       this.restore();
     }
@@ -1400,6 +1675,13 @@ export class CompileBudget {
     this.texturesLooked.clear();
     this.pending.length = 0;
     this.pendingMat = null;
+    this.shadowLights.length = 0;
+    this.shadowFrustums.length = 0;
+    this.shadowLayers.length = 0;
+    this.shadowTex.length = 0;
+    this.shadowTexMats.length = 0;
+    this.shadowNew.clear();
+    this.viewLet.clear();
   }
 }
 

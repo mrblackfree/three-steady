@@ -1858,6 +1858,212 @@ await test('CompileBudget: objects sharing a geometry over the limit are all dra
   return '4 draw calls: every object on the geometry was drawn';
 });
 
+/**
+ * Three shadow casters out of the camera's view, by a shadow-casting light also out of view: their first uploads
+ * happen in the shadow pass. `what` picks what is new about them: their geometries (about 5 MB each), or the alpha-
+ * tested maps their depth material takes (2.4 MB each).
+ */
+async function shadowUploads(light: 'directional' | 'point', what: 'geometries' | 'maps') {
+  const r = makeRenderer();
+  r.shadowMap.enabled = true;
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const at = new THREE.Vector3(20, 0, 0);
+  if (light === 'directional') {
+    const l = new THREE.DirectionalLight(0xffffff, 1);
+    l.position.set(at.x, 10, 0);
+    l.target.position.copy(at);
+    l.castShadow = true;
+    scene.add(l, l.target);
+  } else {
+    const l = new THREE.PointLight(0xffffff, 1);
+    l.position.set(at.x, 3, 0);
+    l.castShadow = true;
+    scene.add(l);
+  }
+  const small = new THREE.PlaneGeometry(0.5, 0.5);
+  const warm = new THREE.Mesh(small, new THREE.MeshBasicMaterial());
+  warm.castShadow = true;
+  warm.position.copy(at);
+  scene.add(warm);
+  // the shadow map and the depth program are there already
+  r.render(scene, cam);
+  const maps: THREE.DataTexture[] = [];
+  const casters = [0, 1, 2].map((i) => {
+    let geometry: THREE.BufferGeometry = small;
+    const mat = new THREE.MeshBasicMaterial();
+    if (what === 'geometries') geometry = new THREE.PlaneGeometry(0.5, 0.5, 300, 300);
+    else {
+      const map = new THREE.DataTexture(new Uint8Array(768 * 768 * 4).fill(255), 768, 768);
+      map.needsUpdate = true;
+      maps.push(map);
+      mat.map = map;
+      mat.alphaTest = 0.5;
+    }
+    const m = new THREE.Mesh(geometry, mat);
+    m.castShadow = true;
+    m.position.set(at.x + i - 1, 0, 1);
+    return m;
+  });
+  scene.add(...casters);
+  const budget = new CompileBudget({ perFrame: 8, uploadBytesPerFrame: 4 * 1024 * 1024 });
+  const draw = () => {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+  };
+  const count = () =>
+    what === 'geometries'
+      ? casters.filter((m) => instanceUploads(m.geometry as unknown as THREE.Object3D) > 0).length
+      : maps.filter((t) => (r.properties.get(t) as { __webglInit?: boolean }).__webglInit !== undefined).length;
+  budget.start();
+  const perFrame: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = count();
+    draw();
+    perFrame.push(count() - before);
+    await frame();
+  }
+  budget.stop();
+  r.forceContextLoss();
+  const kind = what === 'geometries' ? 'geometries of 5 MB' : 'maps of 2.4 MB';
+  assert(Math.max(...perFrame) <= 1, `the shadow pass uploaded ${Math.max(...perFrame)} ${kind} in a frame (limit 4 MiB): ${perFrame.join(', ')}`);
+  assert(count() === 3, `${count()} of 3 uploaded`);
+  return `uploaded per frame: ${perFrame.join(', ')}`;
+}
+
+await test('CompileBudget: geometries of shadow casters out of view count against the limit (directional light)', () => shadowUploads('directional', 'geometries'));
+await test('CompileBudget: geometries of shadow casters out of view count against the limit (point light)', () => shadowUploads('point', 'geometries'));
+await test('CompileBudget: the maps alpha-tested shadow casters out of view bring count against the limit', () => shadowUploads('directional', 'maps'));
+
+await test('CompileBudget: a new light’s shadow camera bounds count from its first frame', async () => {
+  const r = makeRenderer();
+  r.shadowMap.enabled = true;
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const warm = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.5), new THREE.MeshBasicMaterial());
+  warm.castShadow = true;
+  scene.add(warm);
+  r.render(scene, cam);
+  // a light added now, its shadow camera widened to ±30 without updateProjectionMatrix (three applies it with the new map)
+  const l = new THREE.DirectionalLight(0xffffff, 1);
+  l.position.set(20, 10, 0);
+  l.target.position.set(20, 0, 0);
+  l.castShadow = true;
+  Object.assign(l.shadow.camera, { left: -30, right: 30, top: 30, bottom: -30 });
+  scene.add(l, l.target);
+  // three casters of about 5 MB, out of view, 12–14 units from the light's target (outside three's default ±5)
+  const casters = [0, 1, 2].map((i) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.5, 300, 300), new THREE.MeshBasicMaterial());
+    m.castShadow = true;
+    m.position.set(32 + i, 0, 0);
+    scene.add(m);
+    return m;
+  });
+  const budget = new CompileBudget({ perFrame: 8, uploadBytesPerFrame: 4 * 1024 * 1024 });
+  budget.start();
+  const count = () => casters.filter((m) => instanceUploads(m.geometry as unknown as THREE.Object3D) > 0).length;
+  const perFrame: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = count();
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+    perFrame.push(count() - before);
+    await frame();
+  }
+  budget.stop();
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 1, `the first shadow frame uploaded ${Math.max(...perFrame)} geometries of 5 MB (limit 4 MiB): ${perFrame.join(', ')}`);
+  assert(count() === 3, `${count()} of 3 uploaded`);
+  return `uploaded per frame: ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: a shadow caster’s new textures over what is left go ahead of it, one a frame', async () => {
+  const r = makeRenderer();
+  r.shadowMap.enabled = true;
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const l = new THREE.DirectionalLight(0xffffff, 1);
+  l.position.set(20, 10, 0);
+  l.target.position.set(20, 0, 0);
+  l.castShadow = true;
+  scene.add(l, l.target);
+  const small = new THREE.PlaneGeometry(0.5, 0.5);
+  const warm = new THREE.Mesh(small, new THREE.MeshBasicMaterial());
+  warm.castShadow = true;
+  warm.position.set(20, 0, 0);
+  scene.add(warm);
+  r.render(scene, cam);
+  // one caster out of view whose depth material takes three new maps of 2.4 MB
+  const tex = () => {
+    const t = new THREE.DataTexture(new Uint8Array(768 * 768 * 4).fill(255), 768, 768);
+    t.needsUpdate = true;
+    return t;
+  };
+  const mat = new THREE.MeshBasicMaterial({ map: tex(), alphaMap: tex(), alphaTest: 0.5 });
+  (mat as THREE.MeshBasicMaterial & { displacementMap: THREE.Texture }).displacementMap = tex();
+  const maps = [mat.map!, mat.alphaMap!, (mat as THREE.MeshBasicMaterial & { displacementMap: THREE.Texture }).displacementMap];
+  const caster = new THREE.Mesh(small, mat);
+  caster.castShadow = true;
+  caster.position.set(20, 0, 1);
+  scene.add(caster);
+  const budget = new CompileBudget({ perFrame: 8, uploadBytesPerFrame: 4 * 1024 * 1024 });
+  budget.start();
+  const count = () => maps.filter((t) => (r.properties.get(t) as { __webglInit?: boolean }).__webglInit !== undefined).length;
+  const perFrame: number[] = [];
+  for (let f = 0; f < 6; f++) {
+    const before = count();
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+    perFrame.push(count() - before);
+    await frame();
+  }
+  budget.stop();
+  r.forceContextLoss();
+  assert(Math.max(...perFrame) <= 1, `a frame uploaded ${Math.max(...perFrame)} maps of 2.4 MB (limit 4 MiB): ${perFrame.join(', ')}`);
+  assert(count() === 3, `${count()} of 3 maps uploaded`);
+  return `maps uploaded per frame: ${perFrame.join(', ')}`;
+});
+
+await test('CompileBudget: shadow casters outside every shadow camera are left alone', async () => {
+  const r = makeRenderer();
+  r.shadowMap.enabled = true;
+  const cam = camera();
+  const scene = new THREE.Scene();
+  const l = new THREE.DirectionalLight(0xffffff, 1);
+  l.position.set(20, 10, 0);
+  l.target.position.set(20, 0, 0);
+  l.castShadow = true;
+  scene.add(l, l.target);
+  r.render(scene, cam);
+  // out of view and far from the light's shadow camera (±5 around its target)
+  const casters = [0, 1, 2].map((i) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.5, 300, 300), new THREE.MeshBasicMaterial());
+    m.castShadow = true;
+    m.position.set(-20 + i, 0, 0);
+    scene.add(m);
+    return m;
+  });
+  const budget = new CompileBudget({ perFrame: 8, uploadBytesPerFrame: 4 * 1024 * 1024 });
+  budget.start();
+  budget.stop();
+  let frames = 0;
+  while (budget.active && frames < 10) {
+    budget.before(r, scene, cam);
+    r.render(scene, cam);
+    budget.after();
+    frames++;
+    await frame();
+  }
+  const uploaded = casters.filter((m) => instanceUploads(m.geometry as unknown as THREE.Object3D) > 0).length;
+  r.forceContextLoss();
+  assert(frames === 1, `the budget ran ${frames} frames (casters three does not draw were held back)`);
+  assert(uploaded === 0, `${uploaded} casters three does not draw were uploaded`);
+  return `the budget ended after ${frames} frame${frames === 1 ? '' : 's'}; nothing uploaded`;
+});
+
 await test('CompileBudget: static children of a moved parent are seen where three will draw them', () => {
   const r = makeRenderer();
   const cam = camera();
